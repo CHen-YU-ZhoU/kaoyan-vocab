@@ -16,8 +16,15 @@ kaoyan_vocab/android/app/debug/
 kaoyan_vocab/android/app/profile/
 kaoyan_vocab/android/app/release/
 
-# Local-only launcher scripts
+# Local-only launcher scripts & non-essential files
 *.bat
+data/
+scripts/build_apk.ps1
+scripts/build_inspector_web.ps1
+scripts/serve_inspector.ps1
+scripts/serve_web.ps1
+kaoyan_vocab/README.md
+sync/SYNC_SETUP_GUIDE.md
 
 # Workspace temp / IDE
 .mcp-trash/
