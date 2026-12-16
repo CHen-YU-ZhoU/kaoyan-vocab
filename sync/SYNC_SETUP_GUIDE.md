@@ -11,7 +11,7 @@
 ### 2 分钟部署步骤
 1. 登录你的 Google 账号，打开 [Google Apps Script](https://script.google.com/)，点击左上角 **「新项目」**。
 2. 删除编辑器中默认的 `myFunction`，将本目录的 `google_apps_script.gs` 全部内容复制粘贴进去。
-3. 修改第 18 行的默认口令为你自己的私有密码（例如字母+数字组合）：
+3. 修改第 16 行的默认口令为你自己的私有密码（例如字母+数字组合）：
    ```javascript
    const SYNC_TOKEN = '你的私有同步口令';
    ```
