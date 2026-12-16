@@ -16,6 +16,9 @@ kaoyan_vocab/android/app/debug/
 kaoyan_vocab/android/app/profile/
 kaoyan_vocab/android/app/release/
 
+# Local-only launcher scripts
+*.bat
+
 # Workspace temp / IDE
 .mcp-trash/
 *.log
