@@ -1,0 +1,23 @@
+# Secrets & signing keys (NEVER commit)
+*.jks
+*.keystore
+key.properties
+**/key.properties
+**/local.properties
+
+# Build outputs & release binaries (APKs are distributed via GitHub Releases)
+release/
+kaoyan_vocab/build/
+kaoyan_vocab/.dart_tool/
+kaoyan_vocab/.flutter-plugins-dependencies
+kaoyan_vocab/android/.gradle/
+kaoyan_vocab/android/build/
+kaoyan_vocab/android/app/debug/
+kaoyan_vocab/android/app/profile/
+kaoyan_vocab/android/app/release/
+
+# Workspace temp / IDE
+.mcp-trash/
+*.log
+.DS_Store
+Thumbs.db
