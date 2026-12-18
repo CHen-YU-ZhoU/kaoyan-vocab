@@ -20,6 +20,11 @@ class VocabStore extends ChangeNotifier {
   static const String _keySyncConfig = 'kv_sync_config_v1';
   static const String _keyActiveSession = 'kv_active_session_v1';
   static const String _keySeqCursors = 'kv_seq_cursors_v1';
+  static const String _keyTelemetryEvents = 'kv_telemetry_events_v1';
+  static const String _keyStudySessions = 'kv_study_sessions_v1';
+
+  static const int _maxStoredEvents = 15000;
+  static const int _maxStoredSessions = 1500;
 
   final SyncService _syncService;
 
@@ -33,12 +38,15 @@ class VocabStore extends ChangeNotifier {
   final Map<String, WordProgress> _progressMap = {};
   final Map<String, DailyStudyStat> _dailyStats = {};
   final Map<String, ({int index, int updatedAt})> _seqCursors = {};
+  final List<StudyTelemetryEvent> _telemetryEvents = [];
+  final Map<String, StudySessionRecord> _studySessions = {};
   AppSettings _settings = const AppSettings();
   SyncConfig _syncConfig = const SyncConfig();
   StudySessionSnapshot? _activeSession;
 
   Timer? _realtimeSyncTimer;
   bool _hasPendingRealtimeSync = false;
+  int _eventSeq = 0;
 
   VocabDataset? get dataset => _dataset;
   bool get initialized => _initialized;
@@ -53,6 +61,13 @@ class VocabStore extends ChangeNotifier {
       Map<String, WordProgress>.unmodifiable(_progressMap);
   Map<String, DailyStudyStat> get dailyStats =>
       Map<String, DailyStudyStat>.unmodifiable(_dailyStats);
+  List<StudyTelemetryEvent> get telemetryEvents =>
+      List<StudyTelemetryEvent>.unmodifiable(_telemetryEvents);
+  List<StudySessionRecord> get studySessions {
+    final list = _studySessions.values.toList()
+      ..sort((a, b) => b.startedAt.compareTo(a.startedAt));
+    return List<StudySessionRecord>.unmodifiable(list);
+  }
 
   @override
   void dispose() {
@@ -113,6 +128,8 @@ class VocabStore extends ChangeNotifier {
       _restoreSyncConfig(prefs.getString(_keySyncConfig));
       _restoreActiveSession(prefs.getString(_keyActiveSession));
       _restoreSeqCursors(prefs.getString(_keySeqCursors));
+      _restoreTelemetryEvents(prefs.getString(_keyTelemetryEvents));
+      _restoreStudySessions(prefs.getString(_keyStudySessions));
 
       _initialized = true;
       _loadError = null;
@@ -136,23 +153,58 @@ class VocabStore extends ChangeNotifier {
     return _progressMap[wordKey] ?? WordProgress.empty(wordKey);
   }
 
-  UndoRecord markForgot(String wordKey) {
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final today = formatDateKey(DateTime.now());
+  UndoRecord markForgot(
+    String wordKey, {
+    VocabEntry? entry,
+    String? sessionId,
+    String? scopeKey,
+    StudyOrder? order,
+    int? responseMs,
+    bool? flipped,
+    int? flipCount,
+    int? ttsCount,
+    String? inputMethod,
+    bool? reverseMode,
+    bool? requeueEnabled,
+    bool? isRequeued,
+  }) {
+    final nowDt = DateTime.now();
+    final now = nowDt.millisecondsSinceEpoch;
+    final today = formatDateKey(nowDt);
     final prevProgress = _progressMap[wordKey];
     final prevDaily = _dailyStats[today];
 
     final current = prevProgress ?? WordProgress.empty(wordKey);
+    final prevLastReviewedAt = current.lastReviewedAt;
+    final msSinceLastReview =
+        prevLastReviewedAt > 0 ? math.max(0, now - prevLastReviewedAt) : null;
     final updatedForget = Map<String, int>.from(current.forgetByDevice);
     updatedForget[_deviceId] = (updatedForget[_deviceId] ?? 0) + 1;
-    final forgotAt = math.max(now, current.lastKnownAt + 1);
+    final lastOutcomeTs = current.recentOutcomes.isNotEmpty
+        ? current.recentOutcomes.last.ts
+        : 0;
+    final forgotAt = math.max(
+      now,
+      math.max(current.lastKnownAt, lastOutcomeTs) + 1,
+    );
+    final updatedOutcomes = _appendOutcome(
+      current.recentOutcomes,
+      WordReviewOutcome(
+        ts: forgotAt,
+        forgot: true,
+        deviceId: _deviceId,
+        responseMs: responseMs,
+        flipped: flipped,
+      ),
+    );
 
     _progressMap[wordKey] = current.copyWith(
       forgetByDevice: updatedForget,
+      recentOutcomes: updatedOutcomes,
       mastered: false,
       masteredAt: now,
       lastForgotAt: forgotAt,
-      lastReviewedAt: now,
+      lastReviewedAt: forgotAt,
     );
 
     final daily = prevDaily ?? DailyStudyStat(dateKey: today);
@@ -165,7 +217,49 @@ class VocabStore extends ChangeNotifier {
       forgotByDevice: updatedFor,
     );
 
+    final resolvedEntry = entry ?? _firstEntryFor(wordKey);
+    _appendTelemetryEvent(
+      StudyTelemetryEvent(
+        id: _nextEventId(now),
+        ts: now,
+        dateKey: today,
+        hour: nowDt.hour,
+        weekday: nowDt.weekday,
+        deviceId: _deviceId,
+        type: 'review',
+        source: StudyTimeSource.flashcard.wireName,
+        sessionId: sessionId,
+        scopeKey: scopeKey,
+        wordKey: wordKey,
+        entryId: resolvedEntry?.id,
+        unit: resolvedEntry?.unit,
+        lesson: resolvedEntry?.lesson,
+        outcome: 'forgot',
+        responseMs: responseMs,
+        flipped: flipped,
+        flipCount: flipCount,
+        ttsCount: ttsCount,
+        inputMethod: inputMethod,
+        reverseMode: reverseMode,
+        requeueEnabled: requeueEnabled,
+        isRequeued: isRequeued,
+        order: order?.name,
+        prevForgetCount: current.forgetCount,
+        prevKnowCount: current.knowCount,
+        msSinceLastReview: msSinceLastReview,
+      ),
+    );
+    _updateSessionOnReview(
+      sessionId: sessionId,
+      forgot: true,
+      responseMs: responseMs,
+      flipped: flipped ?? false,
+      ttsCount: ttsCount ?? 0,
+      now: now,
+    );
+
     _persistProgressAndStats();
+    _persistTelemetry();
     notifyListeners();
     _scheduleRealtimeSync();
 
@@ -174,32 +268,117 @@ class VocabStore extends ChangeNotifier {
       previousProgress: prevProgress,
       dateKey: today,
       previousDailyStat: prevDaily,
+      forgot: true,
+      entryId: resolvedEntry?.id,
+      sessionId: sessionId,
     );
   }
 
-  UndoRecord markKnown(String wordKey) {
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final today = formatDateKey(DateTime.now());
+  UndoRecord markKnown(
+    String wordKey, {
+    VocabEntry? entry,
+    String? sessionId,
+    String? scopeKey,
+    StudyOrder? order,
+    int? responseMs,
+    bool? flipped,
+    int? flipCount,
+    int? ttsCount,
+    String? inputMethod,
+    bool? reverseMode,
+    bool? requeueEnabled,
+    bool? isRequeued,
+  }) {
+    final nowDt = DateTime.now();
+    final now = nowDt.millisecondsSinceEpoch;
+    final today = formatDateKey(nowDt);
     final prevProgress = _progressMap[wordKey];
     final prevDaily = _dailyStats[today];
 
     final current = prevProgress ?? WordProgress.empty(wordKey);
+    final prevLastReviewedAt = current.lastReviewedAt;
+    final msSinceLastReview =
+        prevLastReviewedAt > 0 ? math.max(0, now - prevLastReviewedAt) : null;
     final updatedKnow = Map<String, int>.from(current.knowByDevice);
     updatedKnow[_deviceId] = (updatedKnow[_deviceId] ?? 0) + 1;
-    final knownAt = math.max(now, current.lastForgotAt + 1);
+    final lastOutcomeTs = current.recentOutcomes.isNotEmpty
+        ? current.recentOutcomes.last.ts
+        : 0;
+    final knownAt = math.max(
+      now,
+      math.max(current.lastForgotAt, lastOutcomeTs) + 1,
+    );
+    final updatedOutcomes = _appendOutcome(
+      current.recentOutcomes,
+      WordReviewOutcome(
+        ts: knownAt,
+        forgot: false,
+        deviceId: _deviceId,
+        responseMs: responseMs,
+        flipped: flipped,
+      ),
+    );
 
     _progressMap[wordKey] = current.copyWith(
       knowByDevice: updatedKnow,
+      recentOutcomes: updatedOutcomes,
       lastKnownAt: knownAt,
-      lastReviewedAt: now,
+      lastReviewedAt: knownAt,
     );
 
     final daily = prevDaily ?? DailyStudyStat(dateKey: today);
     final updatedRev = Map<String, int>.from(daily.reviewedByDevice);
+    final updatedKnown = Map<String, int>.from(daily.knownByDevice);
     updatedRev[_deviceId] = (updatedRev[_deviceId] ?? 0) + 1;
-    _dailyStats[today] = daily.copyWith(reviewedByDevice: updatedRev);
+    updatedKnown[_deviceId] = (updatedKnown[_deviceId] ?? 0) + 1;
+    _dailyStats[today] = daily.copyWith(
+      reviewedByDevice: updatedRev,
+      knownByDevice: updatedKnown,
+    );
+
+    final resolvedEntry = entry ?? _firstEntryFor(wordKey);
+    _appendTelemetryEvent(
+      StudyTelemetryEvent(
+        id: _nextEventId(now),
+        ts: now,
+        dateKey: today,
+        hour: nowDt.hour,
+        weekday: nowDt.weekday,
+        deviceId: _deviceId,
+        type: 'review',
+        source: StudyTimeSource.flashcard.wireName,
+        sessionId: sessionId,
+        scopeKey: scopeKey,
+        wordKey: wordKey,
+        entryId: resolvedEntry?.id,
+        unit: resolvedEntry?.unit,
+        lesson: resolvedEntry?.lesson,
+        outcome: 'know',
+        responseMs: responseMs,
+        flipped: flipped,
+        flipCount: flipCount,
+        ttsCount: ttsCount,
+        inputMethod: inputMethod,
+        reverseMode: reverseMode,
+        requeueEnabled: requeueEnabled,
+        isRequeued: isRequeued,
+        order: order?.name,
+        prevForgetCount: current.forgetCount,
+        prevKnowCount: current.knowCount,
+        msSinceLastReview: msSinceLastReview,
+      ),
+    );
+    _updateSessionOnReview(
+      sessionId: sessionId,
+      forgot: false,
+      responseMs: responseMs,
+      flipped: flipped ?? false,
+      ttsCount: ttsCount ?? 0,
+      now: now,
+    );
 
     _persistProgressAndStats();
+    _persistTelemetry();
     notifyListeners();
     _scheduleRealtimeSync();
 
@@ -208,10 +387,16 @@ class VocabStore extends ChangeNotifier {
       previousProgress: prevProgress,
       dateKey: today,
       previousDailyStat: prevDaily,
+      forgot: false,
+      entryId: resolvedEntry?.id,
+      sessionId: sessionId,
     );
   }
 
   void undo(UndoRecord record) {
+    final nowDt = DateTime.now();
+    final now = nowDt.millisecondsSinceEpoch;
+
     if (record.previousProgress == null) {
       _progressMap.remove(record.wordKey);
     } else {
@@ -224,64 +409,351 @@ class VocabStore extends ChangeNotifier {
       _dailyStats[record.dateKey] = record.previousDailyStat!;
     }
 
+    _appendTelemetryEvent(
+      StudyTelemetryEvent(
+        id: _nextEventId(now),
+        ts: now,
+        dateKey: formatDateKey(nowDt),
+        hour: nowDt.hour,
+        weekday: nowDt.weekday,
+        deviceId: _deviceId,
+        type: 'undo',
+        source: StudyTimeSource.flashcard.wireName,
+        sessionId: record.sessionId,
+        wordKey: record.wordKey,
+        entryId: record.entryId,
+        outcome: record.forgot ? 'forgot' : 'know',
+      ),
+    );
+    if (record.sessionId != null) {
+      final session = _studySessions[record.sessionId!];
+      if (session != null) {
+        _studySessions[record.sessionId!] = session.copyWith(
+          updatedAt: now,
+          undoCount: session.undoCount + 1,
+          reviewedCount: math.max(0, session.reviewedCount - 1),
+          forgotCount: record.forgot
+              ? math.max(0, session.forgotCount - 1)
+              : session.forgotCount,
+          knownCount: !record.forgot
+              ? math.max(0, session.knownCount - 1)
+              : session.knownCount,
+        );
+      }
+    }
+
     _persistProgressAndStats();
+    _persistTelemetry();
     notifyListeners();
     _scheduleRealtimeSync();
   }
 
-  void toggleStar(String wordKey) {
+  void toggleStar(
+    String wordKey, {
+    String? source,
+    String? sessionId,
+    VocabEntry? entry,
+  }) {
     final now = DateTime.now().millisecondsSinceEpoch;
     final current = progressFor(wordKey);
+    final nextStarred = !current.starred;
     final updated = current.copyWith(
-      starred: !current.starred,
+      starred: nextStarred,
       starredAt: now,
     );
-    _storeProgress(wordKey, updated);
-  }
-
-  void toggleMastered(String wordKey) {
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final current = progressFor(wordKey);
-    final updated = current.copyWith(
-      mastered: !current.mastered,
-      masteredAt: now,
+    logInteraction(
+      type: 'star_toggle',
+      source: source,
+      sessionId: sessionId,
+      wordKey: wordKey,
+      entry: entry,
+      meta: {'starred': nextStarred},
+      persistNow: false,
     );
     _storeProgress(wordKey, updated);
   }
 
-  void resetWordForgetCount(String wordKey) {
+  void toggleMastered(
+    String wordKey, {
+    String? source,
+    String? sessionId,
+    VocabEntry? entry,
+  }) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final current = progressFor(wordKey);
+    final nextMastered = !current.mastered;
+    final updated = current.copyWith(
+      mastered: nextMastered,
+      masteredAt: now,
+    );
+    logInteraction(
+      type: 'mastered_toggle',
+      source: source,
+      sessionId: sessionId,
+      wordKey: wordKey,
+      entry: entry,
+      meta: {'mastered': nextMastered},
+      persistNow: false,
+    );
+    _storeProgress(wordKey, updated);
+  }
+
+  void resetWordForgetCount(
+    String wordKey, {
+    String? source,
+    VocabEntry? entry,
+  }) {
     final now = DateTime.now().millisecondsSinceEpoch;
     final current = progressFor(wordKey);
     final updated = current.copyWith(
       forgetByDevice: const {},
+      recentOutcomes: const [],
       resetEpochMs: now,
       mastered: false,
       masteredAt: now,
       lastForgotAt: 0,
     );
-    _storeProgress(wordKey, updated);
-  }
-
-  void updateNote(String wordKey, String note) {
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final current = progressFor(wordKey);
-    final updated = current.copyWith(
-      note: note.trim(),
-      noteUpdatedAt: now,
+    logInteraction(
+      type: 'forget_reset',
+      source: source,
+      wordKey: wordKey,
+      entry: entry,
+      meta: {'prevForgetCount': current.forgetCount},
+      persistNow: false,
     );
     _storeProgress(wordKey, updated);
   }
 
-  void recordStudySeconds(int deltaSeconds) {
+  void updateNote(
+    String wordKey,
+    String note, {
+    String? source,
+    String? sessionId,
+    VocabEntry? entry,
+  }) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final trimmed = note.trim();
+    final current = progressFor(wordKey);
+    final updated = current.copyWith(
+      note: trimmed,
+      noteUpdatedAt: now,
+    );
+    logInteraction(
+      type: 'note_edit',
+      source: source,
+      sessionId: sessionId,
+      wordKey: wordKey,
+      entry: entry,
+      meta: {'noteLength': trimmed.length},
+      persistNow: false,
+    );
+    _storeProgress(wordKey, updated);
+  }
+
+  void recordStudySeconds(
+    int deltaSeconds, {
+    StudyTimeSource source = StudyTimeSource.flashcard,
+    String? sessionId,
+    String? scopeKey,
+    Map<String, dynamic> meta = const {},
+  }) {
     if (deltaSeconds <= 0) return;
-    final today = formatDateKey(DateTime.now());
+    final nowDt = DateTime.now();
+    final now = nowDt.millisecondsSinceEpoch;
+    final today = formatDateKey(nowDt);
     final daily = _dailyStats[today] ?? DailyStudyStat(dateKey: today);
     final updatedSec = Map<String, int>.from(daily.studySecondsByDevice);
     updatedSec[_deviceId] = (updatedSec[_deviceId] ?? 0) + deltaSeconds;
-    _dailyStats[today] = daily.copyWith(studySecondsByDevice: updatedSec);
+
+    final updatedFlashcardSec =
+        Map<String, int>.from(daily.flashcardSecondsByDevice);
+    final updatedReviewHubSec =
+        Map<String, int>.from(daily.reviewHubSecondsByDevice);
+    switch (source) {
+      case StudyTimeSource.flashcard:
+        updatedFlashcardSec[_deviceId] =
+            (updatedFlashcardSec[_deviceId] ?? 0) + deltaSeconds;
+      case StudyTimeSource.reviewHub:
+        updatedReviewHubSec[_deviceId] =
+            (updatedReviewHubSec[_deviceId] ?? 0) + deltaSeconds;
+    }
+
+    _dailyStats[today] = daily.copyWith(
+      studySecondsByDevice: updatedSec,
+      flashcardSecondsByDevice: updatedFlashcardSec,
+      reviewHubSecondsByDevice: updatedReviewHubSec,
+    );
+
+    if (sessionId != null) {
+      final session = _studySessions[sessionId];
+      if (session != null) {
+        _studySessions[sessionId] = session.copyWith(
+          updatedAt: now,
+          durationSec: session.durationSec + deltaSeconds,
+        );
+      }
+    }
+
+    _appendTelemetryEvent(
+      StudyTelemetryEvent(
+        id: _nextEventId(now),
+        ts: now,
+        dateKey: today,
+        hour: nowDt.hour,
+        weekday: nowDt.weekday,
+        deviceId: _deviceId,
+        type: 'dwell',
+        source: source.wireName,
+        sessionId: sessionId,
+        scopeKey: scopeKey,
+        durationSec: deltaSeconds,
+        meta: meta,
+      ),
+    );
+
     _persistProgressAndStats();
+    _persistTelemetry();
     notifyListeners();
     _scheduleRealtimeSync();
+  }
+
+  /// Creates and persists a real-time study session record (flashcard deck or ReviewHub visit).
+  String startStudySession({
+    required StudyTimeSource source,
+    required String title,
+    String? scopeKey,
+    StudyOrder? order,
+    bool reverseMode = false,
+    bool requeueEnabled = false,
+    int plannedCount = 0,
+    Map<String, dynamic> meta = const {},
+  }) {
+    final nowDt = DateTime.now();
+    final now = nowDt.millisecondsSinceEpoch;
+    final sessionId = 's_${now}_${_deviceId}_${++_eventSeq}';
+    _studySessions[sessionId] = StudySessionRecord(
+      sessionId: sessionId,
+      deviceId: _deviceId,
+      source: source.wireName,
+      title: title,
+      startedAt: now,
+      updatedAt: now,
+      scopeKey: scopeKey,
+      order: order?.name,
+      reverseMode: reverseMode,
+      requeueEnabled: requeueEnabled,
+      plannedCount: plannedCount,
+    );
+    _trimStudySessions();
+    _appendTelemetryEvent(
+      StudyTelemetryEvent(
+        id: _nextEventId(now),
+        ts: now,
+        dateKey: formatDateKey(nowDt),
+        hour: nowDt.hour,
+        weekday: nowDt.weekday,
+        deviceId: _deviceId,
+        type: 'session_start',
+        source: source.wireName,
+        sessionId: sessionId,
+        scopeKey: scopeKey,
+        order: order?.name,
+        reverseMode: reverseMode,
+        requeueEnabled: requeueEnabled,
+        meta: {
+          'title': title,
+          'plannedCount': plannedCount,
+          ...meta,
+        },
+      ),
+    );
+    _persistTelemetry();
+    _scheduleRealtimeSync();
+    return sessionId;
+  }
+
+  /// Marks a study session finished and records a session_end telemetry event in real time.
+  void finishStudySession(
+    String sessionId, {
+    bool completed = false,
+    Map<String, dynamic> meta = const {},
+  }) {
+    final session = _studySessions[sessionId];
+    if (session == null || session.endedAt != null) return;
+    final nowDt = DateTime.now();
+    final now = nowDt.millisecondsSinceEpoch;
+    final finished = session.copyWith(
+      updatedAt: now,
+      endedAt: now,
+      completed: completed || session.completed,
+    );
+    _studySessions[sessionId] = finished;
+    _appendTelemetryEvent(
+      StudyTelemetryEvent(
+        id: _nextEventId(now),
+        ts: now,
+        dateKey: formatDateKey(nowDt),
+        hour: nowDt.hour,
+        weekday: nowDt.weekday,
+        deviceId: _deviceId,
+        type: 'session_end',
+        source: finished.source,
+        sessionId: sessionId,
+        scopeKey: finished.scopeKey,
+        durationSec: finished.durationSec,
+        meta: {
+          'title': finished.title,
+          'completed': finished.completed,
+          'reviewedCount': finished.reviewedCount,
+          'knownCount': finished.knownCount,
+          'forgotCount': finished.forgotCount,
+          'undoCount': finished.undoCount,
+          'avgResponseMs': finished.avgResponseMs,
+          ...meta,
+        },
+      ),
+    );
+    _persistTelemetry();
+    _scheduleRealtimeSync();
+  }
+
+  /// Logs granular real-time user interaction events (inspect, reveal, TTS, tab switch, etc.).
+  void logInteraction({
+    required String type,
+    String? source,
+    String? sessionId,
+    String? scopeKey,
+    String? wordKey,
+    VocabEntry? entry,
+    Map<String, dynamic> meta = const {},
+    bool persistNow = true,
+  }) {
+    final nowDt = DateTime.now();
+    final now = nowDt.millisecondsSinceEpoch;
+    final resolvedEntry =
+        entry ?? (wordKey != null ? _firstEntryFor(wordKey) : null);
+    _appendTelemetryEvent(
+      StudyTelemetryEvent(
+        id: _nextEventId(now),
+        ts: now,
+        dateKey: formatDateKey(nowDt),
+        hour: nowDt.hour,
+        weekday: nowDt.weekday,
+        deviceId: _deviceId,
+        type: type,
+        source: source,
+        sessionId: sessionId,
+        scopeKey: scopeKey,
+        wordKey: wordKey ?? resolvedEntry?.wordKey,
+        entryId: resolvedEntry?.id,
+        unit: resolvedEntry?.unit,
+        lesson: resolvedEntry?.lesson,
+        meta: meta,
+      ),
+    );
+    if (persistNow) {
+      _persistTelemetry();
+    }
   }
 
   void updateSettings(AppSettings next) {
@@ -380,8 +852,24 @@ class VocabStore extends ChangeNotifier {
     return _dailyStats[today]?.totalStudySeconds ?? 0;
   }
 
+  int get todayFlashcardSeconds {
+    final today = formatDateKey(DateTime.now());
+    return _dailyStats[today]?.totalFlashcardSeconds ?? 0;
+  }
+
+  int get todayReviewHubSeconds {
+    final today = formatDateKey(DateTime.now());
+    return _dailyStats[today]?.totalReviewHubSeconds ?? 0;
+  }
+
   int get totalStudySeconds =>
       _dailyStats.values.fold(0, (sum, s) => sum + s.totalStudySeconds);
+
+  int get totalFlashcardSeconds =>
+      _dailyStats.values.fold(0, (sum, s) => sum + s.totalFlashcardSeconds);
+
+  int get totalReviewHubSeconds =>
+      _dailyStats.values.fold(0, (sum, s) => sum + s.totalReviewHubSeconds);
 
   int get totalReviewedOps =>
       _dailyStats.values.fold(0, (sum, s) => sum + s.totalReviewed);
@@ -396,17 +884,22 @@ class VocabStore extends ChangeNotifier {
     return (totalStudySeconds / days).round();
   }
 
+  bool _isActiveDayStat(DailyStudyStat? stat) {
+    if (stat == null) return false;
+    return stat.totalReviewed > 0 || stat.totalStudySeconds >= 30;
+  }
+
   int get streakDays {
     final now = DateTime.now();
     var cursor = DateTime(now.year, now.month, now.day);
     final todayKey = formatDateKey(cursor);
-    if ((_dailyStats[todayKey]?.totalReviewed ?? 0) == 0) {
+    if (!_isActiveDayStat(_dailyStats[todayKey])) {
       cursor = cursor.subtract(const Duration(days: 1));
     }
     var streak = 0;
     while (true) {
       final key = formatDateKey(cursor);
-      if ((_dailyStats[key]?.totalReviewed ?? 0) > 0) {
+      if (_isActiveDayStat(_dailyStats[key])) {
         streak++;
         cursor = cursor.subtract(const Duration(days: 1));
       } else {
@@ -591,13 +1084,20 @@ class VocabStore extends ChangeNotifier {
       cursorsJson[key] = {'index': value.index, 'updatedAt': value.updatedAt};
     });
 
+    final sessionsJson = <String, dynamic>{};
+    _studySessions.forEach((key, value) {
+      sessionsJson[key] = value.toJson();
+    });
+
     return {
-      'schemaVersion': 1,
+      'schemaVersion': 2,
       'updatedAt': DateTime.now().millisecondsSinceEpoch,
       'deviceId': _deviceId,
       'progress': progressJson,
       'dailyStats': statsJson,
       'seqCursors': cursorsJson,
+      'studySessions': sessionsJson,
+      'telemetryEvents': _telemetryEvents.map((e) => e.toJson()).toList(),
     };
   }
 
@@ -617,6 +1117,7 @@ class VocabStore extends ChangeNotifier {
                   wordKey: effectiveKey,
                   forgetByDevice: parsed.forgetByDevice,
                   knowByDevice: parsed.knowByDevice,
+                  recentOutcomes: parsed.recentOutcomes,
                   resetEpochMs: parsed.resetEpochMs,
                   starred: parsed.starred,
                   starredAt: parsed.starredAt,
@@ -651,7 +1152,10 @@ class VocabStore extends ChangeNotifier {
                   dateKey: effectiveDate,
                   reviewedByDevice: parsed.reviewedByDevice,
                   forgotByDevice: parsed.forgotByDevice,
+                  knownByDevice: parsed.knownByDevice,
                   studySecondsByDevice: parsed.studySecondsByDevice,
+                  flashcardSecondsByDevice: parsed.flashcardSecondsByDevice,
+                  reviewHubSecondsByDevice: parsed.reviewHubSecondsByDevice,
                 );
           final local = _dailyStats[effectiveDate];
           _dailyStats[effectiveDate] = local == null
@@ -675,6 +1179,64 @@ class VocabStore extends ChangeNotifier {
         }
       });
       _persistSeqCursors();
+    }
+
+    var telemetryChanged = false;
+    final rawSessions = remote['studySessions'];
+    if (rawSessions is Map) {
+      rawSessions.forEach((key, value) {
+        if (value is Map) {
+          final parsed = StudySessionRecord.fromJson(
+            value.map((k, v) => MapEntry(k.toString(), v)),
+          );
+          final sid = parsed.sessionId.isNotEmpty
+              ? parsed.sessionId
+              : key.toString();
+          if (sid.isEmpty) return;
+          final local = _studySessions[sid];
+          _studySessions[sid] = local == null
+              ? parsed
+              : StudySessionRecord.merge(local, parsed);
+          telemetryChanged = true;
+        }
+      });
+      _trimStudySessions();
+    }
+
+    final rawEvents = remote['telemetryEvents'];
+    if (rawEvents is List) {
+      final byId = <String, StudyTelemetryEvent>{
+        for (final e in _telemetryEvents)
+          if (e.id.isNotEmpty) e.id: e,
+      };
+      for (final item in rawEvents) {
+        if (item is Map) {
+          final parsed = StudyTelemetryEvent.fromJson(
+            item.map((k, v) => MapEntry(k.toString(), v)),
+          );
+          if (parsed.id.isNotEmpty) {
+            byId.putIfAbsent(parsed.id, () => parsed);
+          }
+        }
+      }
+      final merged = byId.values.toList()
+        ..sort((a, b) {
+          final cmp = a.ts.compareTo(b.ts);
+          if (cmp != 0) return cmp;
+          return a.id.compareTo(b.id);
+        });
+      _telemetryEvents
+        ..clear()
+        ..addAll(
+          merged.length > _maxStoredEvents
+              ? merged.sublist(merged.length - _maxStoredEvents)
+              : merged,
+        );
+      telemetryChanged = true;
+    }
+
+    if (telemetryChanged) {
+      _persistTelemetry();
     }
   }
 
@@ -751,6 +1313,8 @@ class VocabStore extends ChangeNotifier {
     if (replace) {
       _progressMap.clear();
       _dailyStats.clear();
+      _telemetryEvents.clear();
+      _studySessions.clear();
     }
     _mergeRemotePayload(map);
 
@@ -762,6 +1326,7 @@ class VocabStore extends ChangeNotifier {
     }
 
     _persistProgressAndStats();
+    _persistTelemetry();
     notifyListeners();
 
     return replace
@@ -793,8 +1358,134 @@ class VocabStore extends ChangeNotifier {
       _progressMap.remove(wordKey);
     }
     _persistProgressAndStats();
+    _persistTelemetry();
     notifyListeners();
     _scheduleRealtimeSync();
+  }
+
+  VocabEntry? _firstEntryFor(String wordKey) {
+    final list = _dataset?.entriesByWordKey[wordKey];
+    if (list == null || list.isEmpty) return null;
+    return list.first;
+  }
+
+  String _nextEventId(int nowMs) => 'e_${nowMs}_${_deviceId}_${++_eventSeq}';
+
+  List<WordReviewOutcome> _appendOutcome(
+    List<WordReviewOutcome> existing,
+    WordReviewOutcome next,
+  ) {
+    final updated = List<WordReviewOutcome>.from(existing)..add(next);
+    if (updated.length > WordProgress.maxRecentOutcomes) {
+      return updated.sublist(updated.length - WordProgress.maxRecentOutcomes);
+    }
+    return updated;
+  }
+
+  void _appendTelemetryEvent(StudyTelemetryEvent event) {
+    _telemetryEvents.add(event);
+    if (_telemetryEvents.length > _maxStoredEvents) {
+      _telemetryEvents.removeRange(
+        0,
+        _telemetryEvents.length - _maxStoredEvents,
+      );
+    }
+  }
+
+  void _updateSessionOnReview({
+    required String? sessionId,
+    required bool forgot,
+    required int? responseMs,
+    required bool flipped,
+    required int ttsCount,
+    required int now,
+  }) {
+    if (sessionId == null) return;
+    final session = _studySessions[sessionId];
+    if (session == null) return;
+    _studySessions[sessionId] = session.copyWith(
+      updatedAt: now,
+      reviewedCount: session.reviewedCount + 1,
+      knownCount: session.knownCount + (forgot ? 0 : 1),
+      forgotCount: session.forgotCount + (forgot ? 1 : 0),
+      flippedCount: session.flippedCount + (flipped ? 1 : 0),
+      ttsCount: session.ttsCount + ttsCount,
+      totalResponseMs: session.totalResponseMs + (responseMs ?? 0),
+    );
+  }
+
+  void _trimStudySessions() {
+    if (_studySessions.length <= _maxStoredSessions) return;
+    final sorted = _studySessions.values.toList()
+      ..sort((a, b) => a.startedAt.compareTo(b.startedAt));
+    final toRemove = sorted.length - _maxStoredSessions;
+    for (var i = 0; i < toRemove; i++) {
+      _studySessions.remove(sorted[i].sessionId);
+    }
+  }
+
+  void _persistTelemetry() {
+    final prefs = _prefs;
+    if (prefs == null) return;
+    prefs.setString(
+      _keyTelemetryEvents,
+      jsonEncode(_telemetryEvents.map((e) => e.toJson()).toList()),
+    );
+    final sessionsMap = <String, dynamic>{};
+    _studySessions.forEach((k, v) {
+      sessionsMap[k] = v.toJson();
+    });
+    prefs.setString(_keyStudySessions, jsonEncode(sessionsMap));
+  }
+
+  void _restoreTelemetryEvents(String? raw) {
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        final restored = <StudyTelemetryEvent>[];
+        for (final item in decoded) {
+          if (item is Map) {
+            restored.add(
+              StudyTelemetryEvent.fromJson(
+                item.map((k, v) => MapEntry(k.toString(), v)),
+              ),
+            );
+          }
+        }
+        if (restored.length > _maxStoredEvents) {
+          _telemetryEvents.addAll(
+            restored.sublist(restored.length - _maxStoredEvents),
+          );
+        } else {
+          _telemetryEvents.addAll(restored);
+        }
+      }
+    } catch (_) {
+      // Ignore corrupted local cache safely.
+    }
+  }
+
+  void _restoreStudySessions(String? raw) {
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        decoded.forEach((k, v) {
+          if (v is Map) {
+            final item = StudySessionRecord.fromJson(
+              v.map((ek, ev) => MapEntry(ek.toString(), ev)),
+            );
+            final sid = item.sessionId.isNotEmpty ? item.sessionId : k.toString();
+            if (sid.isNotEmpty) {
+              _studySessions[sid] = item;
+            }
+          }
+        });
+      }
+    } catch (_) {
+      // Ignore corrupted local cache safely.
+    }
   }
 
   void _persistProgressAndStats() {

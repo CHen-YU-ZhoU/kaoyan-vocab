@@ -45,7 +45,8 @@ class StatsPage extends StatefulWidget {
 class _StatsPageState extends State<StatsPage> {
   _TrendMode _trendMode = _TrendMode.count;
   _TrendMode _cumulativeMode = _TrendMode.count;
-  _ChartPeriod _period = _ChartPeriod.day;
+  _ChartPeriod _trendPeriod = _ChartPeriod.day;
+  _ChartPeriod _cumulativePeriod = _ChartPeriod.day;
   String? _selectedHeatmapDate;
 
   DateTime? _parseDateKey(String key) {
@@ -58,7 +59,10 @@ class _StatsPageState extends State<StatsPage> {
     return DateTime(y, m, d);
   }
 
-  List<_PeriodBucket> _buildPeriodBuckets(VocabStore store) {
+  List<_PeriodBucket> _buildPeriodBuckets(
+    VocabStore store,
+    _ChartPeriod period,
+  ) {
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
 
@@ -75,7 +79,7 @@ class _StatsPageState extends State<StatsPage> {
 
     final buckets = <_PeriodBucket>[];
 
-    switch (_period) {
+    switch (period) {
       case _ChartPeriod.day:
         final defaultStart = DateTime(today.year, today.month, today.day - 29);
         final start = (earliest != null && earliest!.isBefore(defaultStart))
@@ -252,7 +256,8 @@ class _StatsPageState extends State<StatsPage> {
         }
 
         final stubborn = store.topStubbornEntries(15);
-        final buckets = _buildPeriodBuckets(store);
+        final trendBuckets = _buildPeriodBuckets(store, _trendPeriod);
+        final cumulativeBuckets = _buildPeriodBuckets(store, _cumulativePeriod);
         final screenW = MediaQuery.sizeOf(context).width;
         final isWide = screenW >= 900;
         final twoColCharts = screenW >= 1040;
@@ -281,15 +286,14 @@ class _StatsPageState extends State<StatsPage> {
                             children: [
                               Expanded(
                                 flex: 5,
-                                child: _buildTrendCard(context, buckets),
+                                child: _buildTrendCard(context, trendBuckets),
                               ),
                               const SizedBox(width: 14),
                               Expanded(
                                 flex: 5,
                                 child: _buildCumulativeCard(
                                   context,
-                                  store,
-                                  buckets,
+                                  cumulativeBuckets,
                                 ),
                               ),
                             ],
@@ -299,12 +303,12 @@ class _StatsPageState extends State<StatsPage> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Expanded(
-                                flex: 6,
+                                flex: 65,
                                 child: _buildHeatmapCard(context, store),
                               ),
                               const SizedBox(width: 14),
                               Expanded(
-                                flex: 4,
+                                flex: 35,
                                 child: _buildMasteryDonutCard(context, store),
                               ),
                             ],
@@ -312,9 +316,9 @@ class _StatsPageState extends State<StatsPage> {
                           const SizedBox(height: 14),
                           _buildUnitBarsCard(context, store, ds),
                         ] else ...[
-                          _buildTrendCard(context, buckets),
+                          _buildTrendCard(context, trendBuckets),
                           const SizedBox(height: 12),
-                          _buildCumulativeCard(context, store, buckets),
+                          _buildCumulativeCard(context, cumulativeBuckets),
                           const SizedBox(height: 12),
                           _buildHeatmapCard(context, store),
                           const SizedBox(height: 12),
@@ -469,221 +473,318 @@ class _StatsPageState extends State<StatsPage> {
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
 
-    // Build 12 full weeks ending at the end of current week (Mon=1..Sun=7)
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
     final daysUntilSun = 7 - today.weekday;
     final gridEnd = today.add(Duration(days: daysUntilSun));
-    const totalWeeks = 12;
-    final gridStart = gridEnd.subtract(const Duration(days: totalWeeks * 7 - 1));
-
-    var maxScore = 1;
-    final cells = <_HeatmapCell>[];
-    for (var i = 0; i < totalWeeks * 7; i++) {
-      final dt = gridStart.add(Duration(days: i));
-      final key = VocabStore.formatDateKey(dt);
-      final stat = store.dailyStats[key];
-      final reviewed = stat?.totalReviewed ?? 0;
-      final secs = stat?.totalStudySeconds ?? 0;
-      final score = reviewed + (secs ~/ 30);
-      if (score > maxScore) maxScore = score;
-      cells.add(
-        _HeatmapCell(
-          dateKey: key,
-          date: dt,
-          reviewed: reviewed,
-          forgot: stat?.totalForgot ?? 0,
-          studySeconds: secs,
-          score: score,
-          isFuture: dt.isAfter(today),
-          isToday: dt == today,
-        ),
-      );
-    }
 
     final selectedKey = _selectedHeatmapDate ?? VocabStore.formatDateKey(today);
-    final selectedCell = cells.firstWhere(
-      (c) => c.dateKey == selectedKey,
-      orElse: () => cells.last,
-    );
-
-    Color levelColor(int score, bool isFuture) {
-      if (isFuture) return scheme.surfaceContainerHighest.withValues(alpha: 0.35);
-      if (score <= 0) return scheme.surfaceContainerHighest;
-      final ratio = score / maxScore;
-      if (ratio < 0.25) return scheme.primary.withValues(alpha: 0.26);
-      if (ratio < 0.50) return scheme.primary.withValues(alpha: 0.50);
-      if (ratio < 0.75) return scheme.primary.withValues(alpha: 0.74);
-      return scheme.primary;
-    }
+    final selectedDate = _parseDateKey(selectedKey) ?? today;
+    final selectedStat = store.dailyStats[selectedKey];
+    final selectedReviewed = selectedStat?.totalReviewed ?? 0;
+    final selectedSeconds = selectedStat?.totalStudySeconds ?? 0;
 
     return UiInspectTag(
       page: '统计页',
-      label: '学习热图卡片 (近 12 周)',
+      label: '学习热图卡片',
       symbol: '_buildHeatmapCard',
       file: 'lib/pages/stats_page.dart',
       line: 453,
       child: ExpressiveCard(
         padding: const EdgeInsets.all(18),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Row(
               children: [
                 Text('学习热图', style: textTheme.titleMedium),
-              const Spacer(),
-              TonalPillBadge(
-                label:
-                    '${selectedCell.date.month}/${selectedCell.date.day} · '
-                    '${selectedCell.reviewed}词 · '
-                    '${_formatDuration(selectedCell.studySeconds)}',
-                compact: true,
-                backgroundColor: scheme.secondaryContainer,
-                foregroundColor: scheme.onSecondaryContainer,
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              const weekdayColW = 20.0;
-              const gap = 4.0;
-              final availW = constraints.maxWidth - weekdayColW - 6;
-              final cellSize = ((availW - gap * (totalWeeks - 1)) / totalWeeks)
-                  .clamp(12.0, 26.0);
-
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SizedBox(
-                    width: weekdayColW,
-                    child: Column(
-                      children: [
-                        for (var r = 0; r < 7; r++)
-                          SizedBox(
-                            height: cellSize + (r < 6 ? gap : 0),
-                            child: Align(
-                              alignment: Alignment.centerLeft,
-                              child: Text(
-                                r == 0
-                                    ? '一'
-                                    : (r == 2 ? '三' : (r == 4 ? '五' : '')),
-                                style: textTheme.labelSmall?.copyWith(
-                                  fontSize: 10,
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        for (var w = 0; w < totalWeeks; w++)
-                          Column(
-                            children: [
-                              for (var d = 0; d < 7; d++) ...[
-                                if (d > 0) const SizedBox(height: gap),
-                                Builder(
-                                  builder: (context) {
-                                    final cell = cells[w * 7 + d];
-                                    final isSelected =
-                                        cell.dateKey == selectedCell.dateKey;
-                                    return GestureDetector(
-                                      onTap: cell.isFuture
-                                          ? null
-                                          : () {
-                                              HapticFeedback.selectionClick();
-                                              setState(
-                                                () => _selectedHeatmapDate =
-                                                    cell.dateKey,
-                                              );
-                                            },
-                                      child: AnimatedContainer(
-                                        duration: const Duration(
-                                          milliseconds: 160,
-                                        ),
-                                        width: cellSize,
-                                        height: cellSize,
-                                        decoration: BoxDecoration(
-                                          color: levelColor(
-                                            cell.score,
-                                            cell.isFuture,
-                                          ),
-                                          borderRadius: BorderRadius.circular(
-                                            cellSize * 0.28,
-                                          ),
-                                          border: isSelected
-                                              ? Border.all(
-                                                  color: scheme.onSurface,
-                                                  width: 1.6,
-                                                )
-                                              : (cell.isToday
-                                                  ? Border.all(
-                                                      color: scheme.primary,
-                                                      width: 1.2,
-                                                    )
-                                                  : null),
-                                        ),
-                                      ),
-                                    );
-                                  },
-                                ),
-                              ],
-                            ],
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
-              );
-            },
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Text(
-                '近 12 周',
-                style: textTheme.labelSmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-              const Spacer(),
-              Text(
-                '少',
-                style: textTheme.labelSmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(width: 6),
-              for (final a in [0.0, 0.26, 0.50, 0.74, 1.0]) ...[
-                Container(
-                  width: 11,
-                  height: 11,
-                  margin: const EdgeInsets.symmetric(horizontal: 2),
-                  decoration: BoxDecoration(
-                    color: a == 0.0
-                        ? scheme.surfaceContainerHighest
-                        : scheme.primary.withValues(alpha: a),
-                    borderRadius: BorderRadius.circular(3),
-                  ),
+                const Spacer(),
+                TonalPillBadge(
+                  label:
+                      '${selectedDate.month}/${selectedDate.day} · '
+                      '$selectedReviewed词 · '
+                      '${_formatDuration(selectedSeconds)}',
+                  compact: true,
+                  backgroundColor: scheme.secondaryContainer,
+                  foregroundColor: scheme.onSecondaryContainer,
                 ),
               ],
-              const SizedBox(width: 6),
-              Text(
-                '多',
-                style: textTheme.labelSmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
+            ),
+            const SizedBox(height: 12),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                const weekdayColW = 18.0;
+                const labelGap = 6.0;
+                const gap = 3.5;
+                const monthHeaderH = 18.0;
+
+                final availW = math.max(
+                  120.0,
+                  constraints.maxWidth - weekdayColW - labelGap,
+                );
+                // GitHub-style dense uniform square grid: dynamically pick week count
+                // that fills available width cleanly with identical horizontal & vertical gaps.
+                final maxFitWeeks = math.max(
+                  8,
+                  ((availW + gap) / (8.0 + gap)).floor(),
+                );
+                final totalWeeks = ((availW + gap) / 16.5)
+                    .floor()
+                    .clamp(math.min(12, maxFitWeeks), math.min(53, maxFitWeeks))
+                    .toInt();
+                final cellSize =
+                    ((availW - gap * (totalWeeks - 1)) / totalWeeks)
+                        .clamp(7.0, 18.0);
+                final pitch = cellSize + gap;
+                final gridW = totalWeeks * cellSize + (totalWeeks - 1) * gap;
+                final cellRadius = (cellSize * 0.24).clamp(2.2, 4.0);
+
+                final gridStart = gridEnd.subtract(
+                  Duration(days: totalWeeks * 7 - 1),
+                );
+
+                var maxScore = 1;
+                final cells = <_HeatmapCell>[];
+                for (var i = 0; i < totalWeeks * 7; i++) {
+                  final dt = gridStart.add(Duration(days: i));
+                  final key = VocabStore.formatDateKey(dt);
+                  final stat = store.dailyStats[key];
+                  final reviewed = stat?.totalReviewed ?? 0;
+                  final secs = stat?.totalStudySeconds ?? 0;
+                  final score = reviewed + (secs ~/ 30);
+                  if (score > maxScore) maxScore = score;
+                  cells.add(
+                    _HeatmapCell(
+                      dateKey: key,
+                      date: dt,
+                      reviewed: reviewed,
+                      forgot: stat?.totalForgot ?? 0,
+                      studySeconds: secs,
+                      score: score,
+                      isFuture: dt.isAfter(today),
+                      isToday: dt == today,
+                    ),
+                  );
+                }
+
+                Color levelColor(int score, bool isFuture) {
+                  if (isFuture) {
+                    return scheme.surfaceContainerHighest.withValues(alpha: 0.30);
+                  }
+                  if (score <= 0) return scheme.surfaceContainerHighest;
+                  final ratio = score / maxScore;
+                  if (ratio < 0.25) return scheme.primary.withValues(alpha: 0.28);
+                  if (ratio < 0.50) return scheme.primary.withValues(alpha: 0.52);
+                  if (ratio < 0.75) return scheme.primary.withValues(alpha: 0.76);
+                  return scheme.primary;
+                }
+
+                // Compute month labels aligned to week columns (GitHub-style, non-overlapping).
+                final monthLabels = <({int weekIndex, String label})>[];
+                var lastLabeledWeek = -10;
+                int? prevMonth;
+                for (var w = 0; w < totalWeeks; w++) {
+                  final weekMon = cells[w * 7].date;
+                  final month = weekMon.month;
+                  if (prevMonth == null || month != prevMonth) {
+                    final minSpacing = cellSize < 12 ? 4 : 3;
+                    final fitsRightEdge = (w * pitch + 24.0) <= gridW;
+                    if (w - lastLabeledWeek >= minSpacing && fitsRightEdge) {
+                      monthLabels.add((weekIndex: w, label: '$month月'));
+                      lastLabeledWeek = w;
+                    }
+                    prevMonth = month;
+                  }
+                }
+
+                final rangeLabel = totalWeeks >= 52
+                    ? '近 1 年（$totalWeeks 周）'
+                    : '近 $totalWeeks 周';
+
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SizedBox(
+                          width: weekdayColW,
+                          child: Column(
+                            children: [
+                              const SizedBox(height: monthHeaderH),
+                              for (var r = 0; r < 7; r++)
+                                SizedBox(
+                                  height: cellSize + (r < 6 ? gap : 0),
+                                  child: Align(
+                                    alignment: Alignment.centerLeft,
+                                    child: Text(
+                                      r == 0
+                                          ? '一'
+                                          : (r == 2
+                                                ? '三'
+                                                : (r == 4 ? '五' : '')),
+                                      style: textTheme.labelSmall?.copyWith(
+                                        fontSize: 10,
+                                        height: 1.0,
+                                        color: scheme.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: labelGap),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              SizedBox(
+                                width: gridW,
+                                height: monthHeaderH,
+                                child: Stack(
+                                  clipBehavior: Clip.none,
+                                  children: [
+                                    for (final m in monthLabels)
+                                      Positioned(
+                                        left: m.weekIndex * pitch,
+                                        top: 0,
+                                        child: Text(
+                                          m.label,
+                                          style: textTheme.labelSmall?.copyWith(
+                                            fontSize: 10,
+                                            height: 1.2,
+                                            color: scheme.onSurfaceVariant,
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  for (var w = 0; w < totalWeeks; w++) ...[
+                                    if (w > 0) const SizedBox(width: gap),
+                                    Column(
+                                      children: [
+                                        for (var d = 0; d < 7; d++) ...[
+                                          if (d > 0) const SizedBox(height: gap),
+                                          Builder(
+                                            builder: (context) {
+                                              final cell = cells[w * 7 + d];
+                                              final isSelected =
+                                                  cell.dateKey == selectedKey;
+                                              final tip = cell.isFuture
+                                                  ? cell.dateKey
+                                                  : '${cell.dateKey} · ${cell.reviewed}词 · ${_formatDuration(cell.studySeconds)}';
+                                              return Tooltip(
+                                                message: tip,
+                                                waitDuration: const Duration(
+                                                  milliseconds: 350,
+                                                ),
+                                                child: GestureDetector(
+                                                  onTap: cell.isFuture
+                                                      ? null
+                                                      : () {
+                                                          HapticFeedback
+                                                              .selectionClick();
+                                                          setState(
+                                                            () =>
+                                                                _selectedHeatmapDate =
+                                                                    cell.dateKey,
+                                                          );
+                                                        },
+                                                  child: AnimatedContainer(
+                                                    duration: const Duration(
+                                                      milliseconds: 140,
+                                                    ),
+                                                    width: cellSize,
+                                                    height: cellSize,
+                                                    decoration: BoxDecoration(
+                                                      color: levelColor(
+                                                        cell.score,
+                                                        cell.isFuture,
+                                                      ),
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                            cellRadius,
+                                                          ),
+                                                      border: isSelected
+                                                          ? Border.all(
+                                                              color: scheme
+                                                                  .onSurface,
+                                                              width: 1.4,
+                                                            )
+                                                          : (cell.isToday
+                                                                ? Border.all(
+                                                                    color: scheme
+                                                                        .primary,
+                                                                    width: 1.1,
+                                                                  )
+                                                                : null),
+                                                    ),
+                                                  ),
+                                                ),
+                                              );
+                                            },
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Text(
+                          rangeLabel,
+                          style: textTheme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                        const Spacer(),
+                        Text(
+                          '少',
+                          style: textTheme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        for (final a in [0.0, 0.28, 0.52, 0.76, 1.0]) ...[
+                          Container(
+                            width: 11,
+                            height: 11,
+                            margin: const EdgeInsets.symmetric(horizontal: 1.75),
+                            decoration: BoxDecoration(
+                              color: a == 0.0
+                                  ? scheme.surfaceContainerHighest
+                                  : scheme.primary.withValues(alpha: a),
+                              borderRadius: BorderRadius.circular(2.8),
+                            ),
+                          ),
+                        ],
+                        const SizedBox(width: 6),
+                        Text(
+                          '多',
+                          style: textTheme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                );
+              },
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -691,7 +792,7 @@ class _StatsPageState extends State<StatsPage> {
   Widget _buildTrendCard(BuildContext context, List<_PeriodBucket> buckets) {
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
-    final slotW = _period == _ChartPeriod.day ? 42.0 : 56.0;
+    final slotW = _trendPeriod == _ChartPeriod.day ? 42.0 : 56.0;
 
     return UiInspectTag(
       page: '统计页',
@@ -702,7 +803,7 @@ class _StatsPageState extends State<StatsPage> {
       child: ExpressiveCard(
         padding: const EdgeInsets.all(18),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Wrap(
               alignment: WrapAlignment.spaceBetween,
@@ -711,126 +812,124 @@ class _StatsPageState extends State<StatsPage> {
               runSpacing: 8,
               children: [
                 Text('学习趋势', style: textTheme.titleMedium),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  SizedBox(
-                    width: 114,
-                    child: ExpressiveConnectedGroup<_ChartPeriod>(
-                      compact: true,
-                      items: const [
-                        ExpressiveSegmentItem(
-                          value: _ChartPeriod.day,
-                          label: 'D',
-                        ),
-                        ExpressiveSegmentItem(
-                          value: _ChartPeriod.week,
-                          label: 'W',
-                        ),
-                        ExpressiveSegmentItem(
-                          value: _ChartPeriod.month,
-                          label: 'M',
-                        ),
-                      ],
-                      selectedValue: _period,
-                      onChanged: (p) => setState(() => _period = p),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  SizedBox(
-                    width: 102,
-                    child: ExpressiveConnectedGroup<_TrendMode>(
-                      compact: true,
-                      items: const [
-                        ExpressiveSegmentItem(
-                          value: _TrendMode.count,
-                          label: '刷词',
-                        ),
-                        ExpressiveSegmentItem(
-                          value: _TrendMode.duration,
-                          label: '时长',
-                        ),
-                      ],
-                      selectedValue: _trendMode,
-                      onChanged: (m) => setState(() => _trendMode = m),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final canvasW = math.max(
-                constraints.maxWidth,
-                buckets.length * slotW,
-              );
-              return SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                reverse: true,
-                physics: const BouncingScrollPhysics(),
-                child: UiInspectTag(
-                  page: '统计页',
-                  label: _trendMode == _TrendMode.count
-                      ? '刷词堆叠柱状图'
-                      : '学习时长折线面积图',
-                  symbol: _trendMode == _TrendMode.count
-                      ? '_PeriodBarPainter'
-                      : '_PeriodAreaPainter',
-                  file: 'lib/pages/stats_page.dart',
-                  line: _trendMode == _TrendMode.count ? 1284 : 1396,
-                  child: SizedBox(
-                    height: 172,
-                    width: canvasW,
-                    child: _trendMode == _TrendMode.count
-                        ? CustomPaint(
-                            painter: _PeriodBarPainter(
-                              buckets: buckets,
-                              knownColor: scheme.primary,
-                              forgotColor: scheme.error,
-                              emptyColor: scheme.surfaceContainerHighest,
-                              labelColor: scheme.onSurfaceVariant,
-                              currentLabelColor: scheme.primary,
-                            ),
-                          )
-                        : CustomPaint(
-                            painter: _PeriodAreaPainter(
-                              buckets: buckets,
-                              cumulative: false,
-                              durationMode: true,
-                              lineColor: scheme.tertiary,
-                              fillTop: scheme.tertiary.withValues(alpha: 0.28),
-                              fillBottom: scheme.tertiary.withValues(alpha: 0.0),
-                              gridColor: scheme.outlineVariant.withValues(
-                                alpha: 0.35,
-                              ),
-                              labelColor: scheme.onSurfaceVariant,
-                              currentLabelColor: scheme.tertiary,
-                            ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 120,
+                      child: ExpressiveConnectedGroup<_ChartPeriod>(
+                        compact: true,
+                        height: 28,
+                        items: const [
+                          ExpressiveSegmentItem(
+                            value: _ChartPeriod.day,
+                            label: 'D',
                           ),
-                  ),
+                          ExpressiveSegmentItem(
+                            value: _ChartPeriod.week,
+                            label: 'W',
+                          ),
+                          ExpressiveSegmentItem(
+                            value: _ChartPeriod.month,
+                            label: 'M',
+                          ),
+                        ],
+                        selectedValue: _trendPeriod,
+                        onChanged: (p) => setState(() => _trendPeriod = p),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    SizedBox(
+                      width: 112,
+                      child: ExpressiveConnectedGroup<_TrendMode>(
+                        compact: true,
+                        height: 28,
+                        items: const [
+                          ExpressiveSegmentItem(
+                            value: _TrendMode.count,
+                            label: '刷词',
+                          ),
+                          ExpressiveSegmentItem(
+                            value: _TrendMode.duration,
+                            label: '时长',
+                          ),
+                        ],
+                        selectedValue: _trendMode,
+                        onChanged: (m) => setState(() => _trendMode = m),
+                      ),
+                    ),
+                  ],
                 ),
-              );
-            },
-          ),
-        ],
-      ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final canvasW = math.max(
+                  constraints.maxWidth,
+                  buckets.length * slotW,
+                );
+                return SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  reverse: true,
+                  physics: const BouncingScrollPhysics(),
+                  child: UiInspectTag(
+                    page: '统计页',
+                    label: _trendMode == _TrendMode.count
+                        ? '刷词堆叠柱状图'
+                        : '学习时长折线面积图',
+                    symbol: _trendMode == _TrendMode.count
+                        ? '_PeriodBarPainter'
+                        : '_PeriodAreaPainter',
+                    file: 'lib/pages/stats_page.dart',
+                    line: _trendMode == _TrendMode.count ? 1284 : 1396,
+                    child: SizedBox(
+                      height: 172,
+                      width: canvasW,
+                      child: _trendMode == _TrendMode.count
+                          ? CustomPaint(
+                              painter: _PeriodBarPainter(
+                                buckets: buckets,
+                                knownColor: scheme.primary,
+                                forgotColor: scheme.error,
+                                emptyColor: scheme.surfaceContainerHighest,
+                                labelColor: scheme.onSurfaceVariant,
+                                currentLabelColor: scheme.primary,
+                              ),
+                            )
+                          : CustomPaint(
+                              painter: _PeriodAreaPainter(
+                                buckets: buckets,
+                                cumulative: false,
+                                durationMode: true,
+                                lineColor: scheme.tertiary,
+                                fillTop: scheme.tertiary.withValues(alpha: 0.28),
+                                fillBottom: scheme.tertiary.withValues(alpha: 0.0),
+                                gridColor: scheme.outlineVariant.withValues(
+                                  alpha: 0.35,
+                                ),
+                                labelColor: scheme.onSurfaceVariant,
+                                currentLabelColor: scheme.tertiary,
+                              ),
+                            ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ],
+        ),
       ),
     );
   }
 
   Widget _buildCumulativeCard(
     BuildContext context,
-    VocabStore store,
     List<_PeriodBucket> buckets,
   ) {
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
-    final slotW = _period == _ChartPeriod.day ? 42.0 : 56.0;
-    final totalBadge = _cumulativeMode == _TrendMode.count
-        ? '累计 ${store.totalReviewedOps} 词'
-        : '累计 ${_formatDuration(store.totalStudySeconds)}';
+    final slotW = _cumulativePeriod == _ChartPeriod.day ? 42.0 : 56.0;
 
     return UiInspectTag(
       page: '统计页',
@@ -841,7 +940,7 @@ class _StatsPageState extends State<StatsPage> {
       child: ExpressiveCard(
         padding: const EdgeInsets.all(18),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Wrap(
               alignment: WrapAlignment.spaceBetween,
@@ -849,86 +948,101 @@ class _StatsPageState extends State<StatsPage> {
               spacing: 8,
               runSpacing: 8,
               children: [
+                Text('累计曲线', style: textTheme.titleMedium),
                 Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text('累计曲线', style: textTheme.titleMedium),
-                  const SizedBox(width: 8),
-                  TonalPillBadge(
-                    label: totalBadge,
-                    compact: true,
-                    backgroundColor: _cumulativeMode == _TrendMode.count
-                        ? scheme.primaryContainer
-                        : scheme.tertiaryContainer,
-                    foregroundColor: _cumulativeMode == _TrendMode.count
-                        ? scheme.onPrimaryContainer
-                        : scheme.onTertiaryContainer,
-                  ),
-                ],
-              ),
-              SizedBox(
-                width: 102,
-                child: ExpressiveConnectedGroup<_TrendMode>(
-                  compact: true,
-                  items: const [
-                    ExpressiveSegmentItem(
-                      value: _TrendMode.count,
-                      label: '刷词',
+                    SizedBox(
+                      width: 120,
+                      child: ExpressiveConnectedGroup<_ChartPeriod>(
+                        compact: true,
+                        height: 28,
+                        items: const [
+                          ExpressiveSegmentItem(
+                            value: _ChartPeriod.day,
+                            label: 'D',
+                          ),
+                          ExpressiveSegmentItem(
+                            value: _ChartPeriod.week,
+                            label: 'W',
+                          ),
+                          ExpressiveSegmentItem(
+                            value: _ChartPeriod.month,
+                            label: 'M',
+                          ),
+                        ],
+                        selectedValue: _cumulativePeriod,
+                        onChanged: (p) =>
+                            setState(() => _cumulativePeriod = p),
+                      ),
                     ),
-                    ExpressiveSegmentItem(
-                      value: _TrendMode.duration,
-                      label: '时长',
+                    const SizedBox(width: 6),
+                    SizedBox(
+                      width: 112,
+                      child: ExpressiveConnectedGroup<_TrendMode>(
+                        compact: true,
+                        height: 28,
+                        items: const [
+                          ExpressiveSegmentItem(
+                            value: _TrendMode.count,
+                            label: '刷词',
+                          ),
+                          ExpressiveSegmentItem(
+                            value: _TrendMode.duration,
+                            label: '时长',
+                          ),
+                        ],
+                        selectedValue: _cumulativeMode,
+                        onChanged: (m) => setState(() => _cumulativeMode = m),
+                      ),
                     ),
                   ],
-                  selectedValue: _cumulativeMode,
-                  onChanged: (m) => setState(() => _cumulativeMode = m),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final canvasW = math.max(
-                constraints.maxWidth,
-                buckets.length * slotW,
-              );
-              final accent = _cumulativeMode == _TrendMode.count
-                  ? scheme.primary
-                  : scheme.tertiary;
-              return SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                reverse: true,
-                physics: const BouncingScrollPhysics(),
-                child: UiInspectTag(
-                  page: '统计页',
-                  label: '累计面积折线图',
-                  symbol: '_PeriodAreaPainter',
-                  file: 'lib/pages/stats_page.dart',
-                  line: 1396,
-                  child: SizedBox(
-                    height: 172,
-                    width: canvasW,
-                    child: CustomPaint(
-                      painter: _PeriodAreaPainter(
-                        buckets: buckets,
-                        cumulative: true,
-                        durationMode: _cumulativeMode == _TrendMode.duration,
-                        lineColor: accent,
-                        fillTop: accent.withValues(alpha: 0.28),
-                        fillBottom: accent.withValues(alpha: 0.0),
-                        gridColor: scheme.outlineVariant.withValues(alpha: 0.35),
-                        labelColor: scheme.onSurfaceVariant,
-                        currentLabelColor: accent,
+              ],
+            ),
+            const SizedBox(height: 14),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final canvasW = math.max(
+                  constraints.maxWidth,
+                  buckets.length * slotW,
+                );
+                final accent = _cumulativeMode == _TrendMode.count
+                    ? scheme.primary
+                    : scheme.tertiary;
+                return SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  reverse: true,
+                  physics: const BouncingScrollPhysics(),
+                  child: UiInspectTag(
+                    page: '统计页',
+                    label: '累计面积折线图',
+                    symbol: '_PeriodAreaPainter',
+                    file: 'lib/pages/stats_page.dart',
+                    line: 1396,
+                    child: SizedBox(
+                      height: 172,
+                      width: canvasW,
+                      child: CustomPaint(
+                        painter: _PeriodAreaPainter(
+                          buckets: buckets,
+                          cumulative: true,
+                          durationMode: _cumulativeMode == _TrendMode.duration,
+                          lineColor: accent,
+                          fillTop: accent.withValues(alpha: 0.28),
+                          fillBottom: accent.withValues(alpha: 0.0),
+                          gridColor: scheme.outlineVariant.withValues(alpha: 0.35),
+                          labelColor: scheme.onSurfaceVariant,
+                          currentLabelColor: accent,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              );
-            },
-          ),
-        ],
-      ),
+                );
+              },
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1556,13 +1670,7 @@ class _PeriodAreaPainter extends CustomPainter {
       pts.add(Offset(cx, y));
     }
 
-    final linePath = Path()..moveTo(pts.first.dx, pts.first.dy);
-    for (var i = 0; i < pts.length - 1; i++) {
-      final p0 = pts[i];
-      final p1 = pts[i + 1];
-      final midX = (p0.dx + p1.dx) / 2;
-      linePath.cubicTo(midX, p0.dy, midX, p1.dy, p1.dx, p1.dy);
-    }
+    final linePath = _buildMonotoneSplinePath(pts);
 
     final fillPath = Path.from(linePath)
       ..lineTo(pts.last.dx, baselineY)
@@ -1585,6 +1693,7 @@ class _PeriodAreaPainter extends CustomPainter {
         ..color = lineColor
         ..strokeWidth = 2.6
         ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
         ..style = PaintingStyle.stroke,
     );
 
@@ -1627,6 +1736,64 @@ class _PeriodAreaPainter extends CustomPainter {
       )..layout();
       lbl.paint(canvas, Offset(pts[i].dx - lbl.width / 2, baselineY + 6));
     }
+  }
+
+  /// Fritsch-Carlson monotone cubic Hermite spline (C1-smooth, zero overshoot).
+  Path _buildMonotoneSplinePath(List<Offset> pts) {
+    final path = Path()..moveTo(pts.first.dx, pts.first.dy);
+    final n = pts.length;
+    if (n == 1) return path;
+    if (n == 2) {
+      path.lineTo(pts[1].dx, pts[1].dy);
+      return path;
+    }
+
+    final dx = List<double>.filled(n - 1, 0);
+    final m = List<double>.filled(n - 1, 0);
+    for (var i = 0; i < n - 1; i++) {
+      dx[i] = pts[i + 1].dx - pts[i].dx;
+      m[i] = dx[i].abs() < 1e-6 ? 0.0 : (pts[i + 1].dy - pts[i].dy) / dx[i];
+    }
+
+    final tangents = List<double>.filled(n, 0);
+    tangents[0] = m[0];
+    tangents[n - 1] = m[n - 2];
+    for (var i = 1; i < n - 1; i++) {
+      if (m[i - 1] * m[i] <= 0) {
+        tangents[i] = 0.0;
+      } else {
+        tangents[i] = (2.0 * m[i - 1] * m[i]) / (m[i - 1] + m[i]);
+      }
+    }
+
+    // Fritsch-Carlson monotonicity limiter prevents any overshoot or undershoot.
+    for (var i = 0; i < n - 1; i++) {
+      if (m[i].abs() < 1e-6) {
+        tangents[i] = 0.0;
+        tangents[i + 1] = 0.0;
+      } else {
+        final a = tangents[i] / m[i];
+        final b = tangents[i + 1] / m[i];
+        final sq = a * a + b * b;
+        if (sq > 9.0) {
+          final tau = 3.0 / math.sqrt(sq);
+          tangents[i] = tau * a * m[i];
+          tangents[i + 1] = tau * b * m[i];
+        }
+      }
+    }
+
+    for (var i = 0; i < n - 1; i++) {
+      final p0 = pts[i];
+      final p1 = pts[i + 1];
+      final step = dx[i] / 3.0;
+      final minY = math.min(p0.dy, p1.dy);
+      final maxY = math.max(p0.dy, p1.dy);
+      final c1y = (p0.dy + step * tangents[i]).clamp(minY, maxY);
+      final c2y = (p1.dy - step * tangents[i + 1]).clamp(minY, maxY);
+      path.cubicTo(p0.dx + step, c1y, p1.dx - step, c2y, p1.dx, p1.dy);
+    }
+    return path;
   }
 
   @override

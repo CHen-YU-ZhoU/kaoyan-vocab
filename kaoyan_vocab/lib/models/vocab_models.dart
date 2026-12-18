@@ -200,12 +200,50 @@ class VocabDataset {
   }
 }
 
+/// Single chronological outcome entry for a word (enables recent-N window error checks & forgetting curve analytics).
+class WordReviewOutcome {
+  const WordReviewOutcome({
+    required this.ts,
+    required this.forgot,
+    this.deviceId = '',
+    this.responseMs,
+    this.flipped,
+  });
+
+  final int ts;
+  final bool forgot;
+  final String deviceId;
+  final int? responseMs;
+  final bool? flipped;
+
+  factory WordReviewOutcome.fromJson(Map<String, dynamic> json) {
+    return WordReviewOutcome(
+      ts: (json['ts'] as num?)?.toInt() ?? 0,
+      forgot: json['forgot'] as bool? ?? false,
+      deviceId: json['deviceId'] as String? ?? '',
+      responseMs: (json['responseMs'] as num?)?.toInt(),
+      flipped: json['flipped'] as bool?,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'ts': ts,
+    'forgot': forgot,
+    if (deviceId.isNotEmpty) 'deviceId': deviceId,
+    if (responseMs != null) 'responseMs': responseMs,
+    if (flipped != null) 'flipped': flipped,
+  };
+}
+
 /// Per-word CRDT + LWW progress linked by wordKey across repeated lessons.
 class WordProgress {
+  static const int maxRecentOutcomes = 20;
+
   WordProgress({
     required this.wordKey,
     Map<String, int> forgetByDevice = const {},
     Map<String, int> knowByDevice = const {},
+    List<WordReviewOutcome> recentOutcomes = const [],
     this.resetEpochMs = 0,
     this.starred = false,
     this.starredAt = 0,
@@ -217,13 +255,15 @@ class WordProgress {
     this.lastKnownAt = 0,
     this.lastReviewedAt = 0,
   }) : forgetByDevice = Map<String, int>.unmodifiable(forgetByDevice),
-       knowByDevice = Map<String, int>.unmodifiable(knowByDevice);
+       knowByDevice = Map<String, int>.unmodifiable(knowByDevice),
+       recentOutcomes = List<WordReviewOutcome>.unmodifiable(recentOutcomes);
 
   factory WordProgress.empty(String wordKey) => WordProgress(wordKey: wordKey);
 
   final String wordKey;
   final Map<String, int> forgetByDevice;
   final Map<String, int> knowByDevice;
+  final List<WordReviewOutcome> recentOutcomes;
   final int resetEpochMs;
   final bool starred;
   final int starredAt;
@@ -239,20 +279,35 @@ class WordProgress {
 
   int get knowCount => knowByDevice.values.fold(0, (sum, v) => sum + v);
 
-  bool get hasReviewed => forgetCount > 0 || knowCount > 0;
+  bool get hasReviewed =>
+      forgetCount > 0 || knowCount > 0 || recentOutcomes.isNotEmpty;
 
   /// Cumulative error state (used by ReviewHub "词本 · 错词"):
   /// once forgotten, remains in the error book until manually marked mastered or reset.
   bool get isActiveError => forgetCount > 0 && !mastered;
 
-  /// Latest-outcome overwrite error state (used by CoursesPage "课程"):
-  /// cleared immediately when later marked known; overwritten back to error if forgotten again.
+  /// Recent-2-attempt error state (used by CoursesPage "课程"):
+  /// looks back at the word's most recent 2 review decisions (after resetEpochMs);
+  /// if either of the last 2 attempts was a forget/error, the word is counted here.
+  /// Only cleared when the last 2 consecutive attempts are both known (or marked mastered/reset).
   bool get isLatestError {
-    if (forgetCount <= 0 || mastered) return false;
-    if (lastForgotAt > 0 || lastKnownAt > 0) {
-      return lastForgotAt > lastKnownAt;
+    if (mastered) return false;
+    final effectiveOutcomes = resetEpochMs > 0
+        ? recentOutcomes.where((o) => o.ts > resetEpochMs).toList()
+        : recentOutcomes;
+    if (effectiveOutcomes.isNotEmpty) {
+      final start = math.max(0, effectiveOutcomes.length - 2);
+      for (var i = start; i < effectiveOutcomes.length; i++) {
+        if (effectiveOutcomes[i].forgot) return true;
+      }
+      return false;
     }
-    return true;
+    // Legacy fallback when migrating pre-history progress records without recentOutcomes.
+    if (forgetCount <= 0) return false;
+    if (lastForgotAt > 0 && lastKnownAt == 0) return true;
+    if (lastForgotAt > lastKnownAt) return true;
+    if (lastKnownAt > lastForgotAt && knowCount == 1) return true;
+    return false;
   }
 
   bool get isMeaningful =>
@@ -265,6 +320,7 @@ class WordProgress {
   WordProgress copyWith({
     Map<String, int>? forgetByDevice,
     Map<String, int>? knowByDevice,
+    List<WordReviewOutcome>? recentOutcomes,
     int? resetEpochMs,
     bool? starred,
     int? starredAt,
@@ -280,6 +336,7 @@ class WordProgress {
       wordKey: wordKey,
       forgetByDevice: forgetByDevice ?? this.forgetByDevice,
       knowByDevice: knowByDevice ?? this.knowByDevice,
+      recentOutcomes: recentOutcomes ?? this.recentOutcomes,
       resetEpochMs: resetEpochMs ?? this.resetEpochMs,
       starred: starred ?? this.starred,
       starredAt: starredAt ?? this.starredAt,
@@ -294,10 +351,23 @@ class WordProgress {
   }
 
   factory WordProgress.fromJson(Map<String, dynamic> json) {
+    final rawOutcomes = json['recentOutcomes'] as List<dynamic>? ?? const [];
+    final outcomes = rawOutcomes
+        .whereType<Map>()
+        .map(
+          (e) => WordReviewOutcome.fromJson(
+            e.map((k, v) => MapEntry(k.toString(), v)),
+          ),
+        )
+        .toList()
+      ..sort((a, b) => a.ts.compareTo(b.ts));
     return WordProgress(
       wordKey: json['wordKey'] as String? ?? '',
       forgetByDevice: _parseIntMap(json['forgetByDevice']),
       knowByDevice: _parseIntMap(json['knowByDevice']),
+      recentOutcomes: outcomes.length > maxRecentOutcomes
+          ? outcomes.sublist(outcomes.length - maxRecentOutcomes)
+          : outcomes,
       resetEpochMs: (json['resetEpochMs'] as num?)?.toInt() ?? 0,
       starred: json['starred'] as bool? ?? false,
       starredAt: (json['starredAt'] as num?)?.toInt() ?? 0,
@@ -315,6 +385,8 @@ class WordProgress {
     'wordKey': wordKey,
     'forgetByDevice': forgetByDevice,
     'knowByDevice': knowByDevice,
+    if (recentOutcomes.isNotEmpty)
+      'recentOutcomes': recentOutcomes.map((o) => o.toJson()).toList(),
     'resetEpochMs': resetEpochMs,
     'starred': starred,
     'starredAt': starredAt,
@@ -346,6 +418,12 @@ class WordProgress {
       mergedKnow = _mergeMaxIntMaps(a.knowByDevice, b.knowByDevice);
       mergedResetEpoch = a.resetEpochMs;
     }
+
+    final mergedOutcomes = _mergeOutcomes(
+      a.recentOutcomes,
+      b.recentOutcomes,
+      mergedResetEpoch,
+    );
 
     final bool mergedStarred;
     final int mergedStarredAt;
@@ -387,6 +465,7 @@ class WordProgress {
       wordKey: a.wordKey.isNotEmpty ? a.wordKey : b.wordKey,
       forgetByDevice: mergedForget,
       knowByDevice: mergedKnow,
+      recentOutcomes: mergedOutcomes,
       resetEpochMs: mergedResetEpoch,
       starred: mergedStarred,
       starredAt: mergedStarredAt,
@@ -399,6 +478,45 @@ class WordProgress {
       lastReviewedAt: math.max(a.lastReviewedAt, b.lastReviewedAt),
     );
   }
+
+  static List<WordReviewOutcome> _mergeOutcomes(
+    List<WordReviewOutcome> a,
+    List<WordReviewOutcome> b,
+    int resetEpochMs,
+  ) {
+    if (a.isEmpty && b.isEmpty) return const [];
+    final byKey = <String, WordReviewOutcome>{};
+    for (final o in [...a, ...b]) {
+      if (resetEpochMs > 0 && o.ts <= resetEpochMs) continue;
+      final dedupKey = '${o.ts}_${o.deviceId}_${o.forgot ? 1 : 0}';
+      byKey[dedupKey] = o;
+    }
+    final merged = byKey.values.toList()
+      ..sort((x, y) {
+        final cmp = x.ts.compareTo(y.ts);
+        if (cmp != 0) return cmp;
+        return x.deviceId.compareTo(y.deviceId);
+      });
+    if (merged.length > maxRecentOutcomes) {
+      return merged.sublist(merged.length - maxRecentOutcomes);
+    }
+    return merged;
+  }
+}
+
+enum StudyTimeSource {
+  flashcard('flashcard'),
+  reviewHub('review_hub');
+
+  const StudyTimeSource(this.wireName);
+  final String wireName;
+
+  static StudyTimeSource fromWire(String? raw) {
+    return StudyTimeSource.values.firstWhere(
+      (e) => e.wireName == raw || e.name == raw,
+      orElse: () => StudyTimeSource.flashcard,
+    );
+  }
 }
 
 class DailyStudyStat {
@@ -406,35 +524,68 @@ class DailyStudyStat {
     required this.dateKey,
     Map<String, int> reviewedByDevice = const {},
     Map<String, int> forgotByDevice = const {},
+    Map<String, int> knownByDevice = const {},
     Map<String, int> studySecondsByDevice = const {},
+    Map<String, int> flashcardSecondsByDevice = const {},
+    Map<String, int> reviewHubSecondsByDevice = const {},
   }) : reviewedByDevice = Map<String, int>.unmodifiable(reviewedByDevice),
        forgotByDevice = Map<String, int>.unmodifiable(forgotByDevice),
+       knownByDevice = Map<String, int>.unmodifiable(knownByDevice),
        studySecondsByDevice = Map<String, int>.unmodifiable(
          studySecondsByDevice,
+       ),
+       flashcardSecondsByDevice = Map<String, int>.unmodifiable(
+         flashcardSecondsByDevice,
+       ),
+       reviewHubSecondsByDevice = Map<String, int>.unmodifiable(
+         reviewHubSecondsByDevice,
        );
 
   final String dateKey;
   final Map<String, int> reviewedByDevice;
   final Map<String, int> forgotByDevice;
+  final Map<String, int> knownByDevice;
   final Map<String, int> studySecondsByDevice;
+  final Map<String, int> flashcardSecondsByDevice;
+  final Map<String, int> reviewHubSecondsByDevice;
 
   int get totalReviewed => reviewedByDevice.values.fold(0, (sum, v) => sum + v);
 
   int get totalForgot => forgotByDevice.values.fold(0, (sum, v) => sum + v);
 
+  int get totalKnown {
+    final explicit = knownByDevice.values.fold(0, (sum, v) => sum + v);
+    if (explicit > 0) return explicit;
+    return math.max(0, totalReviewed - totalForgot);
+  }
+
   int get totalStudySeconds =>
       studySecondsByDevice.values.fold(0, (sum, v) => sum + v);
+
+  int get totalFlashcardSeconds =>
+      flashcardSecondsByDevice.values.fold(0, (sum, v) => sum + v);
+
+  int get totalReviewHubSeconds =>
+      reviewHubSecondsByDevice.values.fold(0, (sum, v) => sum + v);
 
   DailyStudyStat copyWith({
     Map<String, int>? reviewedByDevice,
     Map<String, int>? forgotByDevice,
+    Map<String, int>? knownByDevice,
     Map<String, int>? studySecondsByDevice,
+    Map<String, int>? flashcardSecondsByDevice,
+    Map<String, int>? reviewHubSecondsByDevice,
   }) {
     return DailyStudyStat(
       dateKey: dateKey,
       reviewedByDevice: reviewedByDevice ?? this.reviewedByDevice,
       forgotByDevice: forgotByDevice ?? this.forgotByDevice,
+      knownByDevice: knownByDevice ?? this.knownByDevice,
       studySecondsByDevice: studySecondsByDevice ?? this.studySecondsByDevice,
+      flashcardSecondsByDevice:
+          flashcardSecondsByDevice ?? this.flashcardSecondsByDevice,
+      reviewHubSecondsByDevice:
+          reviewHubSecondsByDevice ?? this.reviewHubSecondsByDevice,
     );
   }
 
@@ -443,7 +594,10 @@ class DailyStudyStat {
       dateKey: json['dateKey'] as String? ?? '',
       reviewedByDevice: _parseIntMap(json['reviewedByDevice']),
       forgotByDevice: _parseIntMap(json['forgotByDevice']),
+      knownByDevice: _parseIntMap(json['knownByDevice']),
       studySecondsByDevice: _parseIntMap(json['studySecondsByDevice']),
+      flashcardSecondsByDevice: _parseIntMap(json['flashcardSecondsByDevice']),
+      reviewHubSecondsByDevice: _parseIntMap(json['reviewHubSecondsByDevice']),
     );
   }
 
@@ -451,7 +605,12 @@ class DailyStudyStat {
     'dateKey': dateKey,
     'reviewedByDevice': reviewedByDevice,
     'forgotByDevice': forgotByDevice,
+    if (knownByDevice.isNotEmpty) 'knownByDevice': knownByDevice,
     'studySecondsByDevice': studySecondsByDevice,
+    if (flashcardSecondsByDevice.isNotEmpty)
+      'flashcardSecondsByDevice': flashcardSecondsByDevice,
+    if (reviewHubSecondsByDevice.isNotEmpty)
+      'reviewHubSecondsByDevice': reviewHubSecondsByDevice,
   };
 
   static DailyStudyStat merge(DailyStudyStat a, DailyStudyStat b) {
@@ -462,11 +621,305 @@ class DailyStudyStat {
         b.reviewedByDevice,
       ),
       forgotByDevice: _mergeMaxIntMaps(a.forgotByDevice, b.forgotByDevice),
+      knownByDevice: _mergeMaxIntMaps(a.knownByDevice, b.knownByDevice),
       studySecondsByDevice: _mergeMaxIntMaps(
         a.studySecondsByDevice,
         b.studySecondsByDevice,
       ),
+      flashcardSecondsByDevice: _mergeMaxIntMaps(
+        a.flashcardSecondsByDevice,
+        b.flashcardSecondsByDevice,
+      ),
+      reviewHubSecondsByDevice: _mergeMaxIntMaps(
+        a.reviewHubSecondsByDevice,
+        b.reviewHubSecondsByDevice,
+      ),
     );
+  }
+}
+
+/// Detailed real-time telemetry event persisted immediately for rich future analytics & charts.
+class StudyTelemetryEvent {
+  StudyTelemetryEvent({
+    required this.id,
+    required this.ts,
+    required this.dateKey,
+    required this.hour,
+    required this.weekday,
+    required this.deviceId,
+    required this.type,
+    this.source,
+    this.sessionId,
+    this.scopeKey,
+    this.wordKey,
+    this.entryId,
+    this.unit,
+    this.lesson,
+    this.outcome,
+    this.durationSec,
+    this.responseMs,
+    this.flipped,
+    this.flipCount,
+    this.ttsCount,
+    this.inputMethod,
+    this.reverseMode,
+    this.requeueEnabled,
+    this.isRequeued,
+    this.order,
+    this.prevForgetCount,
+    this.prevKnowCount,
+    this.msSinceLastReview,
+    Map<String, dynamic> meta = const {},
+  }) : meta = Map<String, dynamic>.unmodifiable(meta);
+
+  final String id;
+  final int ts;
+  final String dateKey;
+  final int hour;
+  final int weekday;
+  final String deviceId;
+  /// Event types: review, undo, dwell, session_start, session_end,
+  /// star_toggle, mastered_toggle, note_edit, forget_reset,
+  /// word_inspect, meaning_reveal, tts_play, tab_switch.
+  final String type;
+  final String? source;
+  final String? sessionId;
+  final String? scopeKey;
+  final String? wordKey;
+  final String? entryId;
+  final int? unit;
+  final int? lesson;
+  final String? outcome;
+  final int? durationSec;
+  final int? responseMs;
+  final bool? flipped;
+  final int? flipCount;
+  final int? ttsCount;
+  final String? inputMethod;
+  final bool? reverseMode;
+  final bool? requeueEnabled;
+  final bool? isRequeued;
+  final String? order;
+  final int? prevForgetCount;
+  final int? prevKnowCount;
+  final int? msSinceLastReview;
+  final Map<String, dynamic> meta;
+
+  factory StudyTelemetryEvent.fromJson(Map<String, dynamic> json) {
+    final rawMeta = json['meta'];
+    final parsedMeta = rawMeta is Map
+        ? rawMeta.map((k, v) => MapEntry(k.toString(), v))
+        : const <String, dynamic>{};
+    return StudyTelemetryEvent(
+      id: json['id'] as String? ?? '',
+      ts: (json['ts'] as num?)?.toInt() ?? 0,
+      dateKey: json['dateKey'] as String? ?? '',
+      hour: (json['hour'] as num?)?.toInt() ?? 0,
+      weekday: (json['weekday'] as num?)?.toInt() ?? 1,
+      deviceId: json['deviceId'] as String? ?? '',
+      type: json['type'] as String? ?? '',
+      source: json['source'] as String?,
+      sessionId: json['sessionId'] as String?,
+      scopeKey: json['scopeKey'] as String?,
+      wordKey: json['wordKey'] as String?,
+      entryId: json['entryId'] as String?,
+      unit: (json['unit'] as num?)?.toInt(),
+      lesson: (json['lesson'] as num?)?.toInt(),
+      outcome: json['outcome'] as String?,
+      durationSec: (json['durationSec'] as num?)?.toInt(),
+      responseMs: (json['responseMs'] as num?)?.toInt(),
+      flipped: json['flipped'] as bool?,
+      flipCount: (json['flipCount'] as num?)?.toInt(),
+      ttsCount: (json['ttsCount'] as num?)?.toInt(),
+      inputMethod: json['inputMethod'] as String?,
+      reverseMode: json['reverseMode'] as bool?,
+      requeueEnabled: json['requeueEnabled'] as bool?,
+      isRequeued: json['isRequeued'] as bool?,
+      order: json['order'] as String?,
+      prevForgetCount: (json['prevForgetCount'] as num?)?.toInt(),
+      prevKnowCount: (json['prevKnowCount'] as num?)?.toInt(),
+      msSinceLastReview: (json['msSinceLastReview'] as num?)?.toInt(),
+      meta: parsedMeta,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'ts': ts,
+    'dateKey': dateKey,
+    'hour': hour,
+    'weekday': weekday,
+    'deviceId': deviceId,
+    'type': type,
+    if (source != null) 'source': source,
+    if (sessionId != null) 'sessionId': sessionId,
+    if (scopeKey != null) 'scopeKey': scopeKey,
+    if (wordKey != null) 'wordKey': wordKey,
+    if (entryId != null) 'entryId': entryId,
+    if (unit != null) 'unit': unit,
+    if (lesson != null) 'lesson': lesson,
+    if (outcome != null) 'outcome': outcome,
+    if (durationSec != null) 'durationSec': durationSec,
+    if (responseMs != null) 'responseMs': responseMs,
+    if (flipped != null) 'flipped': flipped,
+    if (flipCount != null) 'flipCount': flipCount,
+    if (ttsCount != null) 'ttsCount': ttsCount,
+    if (inputMethod != null) 'inputMethod': inputMethod,
+    if (reverseMode != null) 'reverseMode': reverseMode,
+    if (requeueEnabled != null) 'requeueEnabled': requeueEnabled,
+    if (isRequeued != null) 'isRequeued': isRequeued,
+    if (order != null) 'order': order,
+    if (prevForgetCount != null) 'prevForgetCount': prevForgetCount,
+    if (prevKnowCount != null) 'prevKnowCount': prevKnowCount,
+    if (msSinceLastReview != null) 'msSinceLastReview': msSinceLastReview,
+    if (meta.isNotEmpty) 'meta': meta,
+  };
+}
+
+/// Real-time updated summary record for a study session (flashcard deck or review hub visit).
+class StudySessionRecord {
+  const StudySessionRecord({
+    required this.sessionId,
+    required this.deviceId,
+    required this.source,
+    required this.title,
+    required this.startedAt,
+    required this.updatedAt,
+    this.endedAt,
+    this.scopeKey,
+    this.order,
+    this.reverseMode = false,
+    this.requeueEnabled = false,
+    this.plannedCount = 0,
+    this.reviewedCount = 0,
+    this.knownCount = 0,
+    this.forgotCount = 0,
+    this.undoCount = 0,
+    this.flippedCount = 0,
+    this.ttsCount = 0,
+    this.totalResponseMs = 0,
+    this.durationSec = 0,
+    this.completed = false,
+  });
+
+  final String sessionId;
+  final String deviceId;
+  final String source;
+  final String title;
+  final int startedAt;
+  final int updatedAt;
+  final int? endedAt;
+  final String? scopeKey;
+  final String? order;
+  final bool reverseMode;
+  final bool requeueEnabled;
+  final int plannedCount;
+  final int reviewedCount;
+  final int knownCount;
+  final int forgotCount;
+  final int undoCount;
+  final int flippedCount;
+  final int ttsCount;
+  final int totalResponseMs;
+  final int durationSec;
+  final bool completed;
+
+  int get avgResponseMs =>
+      reviewedCount > 0 ? (totalResponseMs / reviewedCount).round() : 0;
+
+  double get accuracy =>
+      reviewedCount > 0 ? (knownCount / reviewedCount).clamp(0.0, 1.0) : 0.0;
+
+  StudySessionRecord copyWith({
+    int? updatedAt,
+    int? endedAt,
+    int? reviewedCount,
+    int? knownCount,
+    int? forgotCount,
+    int? undoCount,
+    int? flippedCount,
+    int? ttsCount,
+    int? totalResponseMs,
+    int? durationSec,
+    bool? completed,
+  }) {
+    return StudySessionRecord(
+      sessionId: sessionId,
+      deviceId: deviceId,
+      source: source,
+      title: title,
+      startedAt: startedAt,
+      updatedAt: updatedAt ?? this.updatedAt,
+      endedAt: endedAt ?? this.endedAt,
+      scopeKey: scopeKey,
+      order: order,
+      reverseMode: reverseMode,
+      requeueEnabled: requeueEnabled,
+      plannedCount: plannedCount,
+      reviewedCount: reviewedCount ?? this.reviewedCount,
+      knownCount: knownCount ?? this.knownCount,
+      forgotCount: forgotCount ?? this.forgotCount,
+      undoCount: undoCount ?? this.undoCount,
+      flippedCount: flippedCount ?? this.flippedCount,
+      ttsCount: ttsCount ?? this.ttsCount,
+      totalResponseMs: totalResponseMs ?? this.totalResponseMs,
+      durationSec: durationSec ?? this.durationSec,
+      completed: completed ?? this.completed,
+    );
+  }
+
+  factory StudySessionRecord.fromJson(Map<String, dynamic> json) {
+    return StudySessionRecord(
+      sessionId: json['sessionId'] as String? ?? '',
+      deviceId: json['deviceId'] as String? ?? '',
+      source: json['source'] as String? ?? 'flashcard',
+      title: json['title'] as String? ?? '',
+      startedAt: (json['startedAt'] as num?)?.toInt() ?? 0,
+      updatedAt: (json['updatedAt'] as num?)?.toInt() ?? 0,
+      endedAt: (json['endedAt'] as num?)?.toInt(),
+      scopeKey: json['scopeKey'] as String?,
+      order: json['order'] as String?,
+      reverseMode: json['reverseMode'] as bool? ?? false,
+      requeueEnabled: json['requeueEnabled'] as bool? ?? false,
+      plannedCount: (json['plannedCount'] as num?)?.toInt() ?? 0,
+      reviewedCount: (json['reviewedCount'] as num?)?.toInt() ?? 0,
+      knownCount: (json['knownCount'] as num?)?.toInt() ?? 0,
+      forgotCount: (json['forgotCount'] as num?)?.toInt() ?? 0,
+      undoCount: (json['undoCount'] as num?)?.toInt() ?? 0,
+      flippedCount: (json['flippedCount'] as num?)?.toInt() ?? 0,
+      ttsCount: (json['ttsCount'] as num?)?.toInt() ?? 0,
+      totalResponseMs: (json['totalResponseMs'] as num?)?.toInt() ?? 0,
+      durationSec: (json['durationSec'] as num?)?.toInt() ?? 0,
+      completed: json['completed'] as bool? ?? false,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'sessionId': sessionId,
+    'deviceId': deviceId,
+    'source': source,
+    'title': title,
+    'startedAt': startedAt,
+    'updatedAt': updatedAt,
+    if (endedAt != null) 'endedAt': endedAt,
+    if (scopeKey != null) 'scopeKey': scopeKey,
+    if (order != null) 'order': order,
+    'reverseMode': reverseMode,
+    'requeueEnabled': requeueEnabled,
+    'plannedCount': plannedCount,
+    'reviewedCount': reviewedCount,
+    'knownCount': knownCount,
+    'forgotCount': forgotCount,
+    'undoCount': undoCount,
+    'flippedCount': flippedCount,
+    'ttsCount': ttsCount,
+    'totalResponseMs': totalResponseMs,
+    'durationSec': durationSec,
+    'completed': completed,
+  };
+
+  static StudySessionRecord merge(StudySessionRecord a, StudySessionRecord b) {
+    return a.updatedAt >= b.updatedAt ? a : b;
   }
 }
 
@@ -787,12 +1240,18 @@ class UndoRecord {
     required this.previousProgress,
     required this.dateKey,
     required this.previousDailyStat,
+    this.forgot = false,
+    this.entryId,
+    this.sessionId,
   });
 
   final String wordKey;
   final WordProgress? previousProgress;
   final String dateKey;
   final DailyStudyStat? previousDailyStat;
+  final bool forgot;
+  final String? entryId;
+  final String? sessionId;
 }
 
 class ScopeProgressSummary {

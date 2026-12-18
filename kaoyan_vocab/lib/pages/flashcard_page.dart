@@ -85,6 +85,12 @@ class _FlashcardPageState extends State<FlashcardPage>
 
   DateTime? _studySegmentStart;
   Timer? _studyFlushTimer;
+  String? _sessionId;
+  DateTime _cardShownAt = DateTime.now();
+  bool _cardFlipped = false;
+  int _cardFlipCount = 0;
+  int _cardTtsCount = 0;
+  final Set<String> _seenWordKeysInSession = {};
 
   Offset _dragOffset = Offset.zero;
   Offset _swipeStartOffset = Offset.zero;
@@ -139,7 +145,7 @@ class _FlashcardPageState extends State<FlashcardPage>
     if (_completed) return;
     _studySegmentStart ??= DateTime.now();
     _studyFlushTimer ??= Timer.periodic(
-      const Duration(seconds: 15),
+      const Duration(seconds: 10),
       (_) => _flushStudyTime(restart: !_completed),
     );
   }
@@ -150,12 +156,25 @@ class _FlashcardPageState extends State<FlashcardPage>
       final secs = DateTime.now().difference(start).inSeconds;
       if (secs > 0) {
         // Cap single interval at 120s to avoid counting idle background time
-        widget.store.recordStudySeconds(math.min(secs, 120));
+        widget.store.recordStudySeconds(
+          math.min(secs, 120),
+          source: StudyTimeSource.flashcard,
+          sessionId: _sessionId,
+          scopeKey: widget.sequentialScopeKey,
+          meta: {'title': _sessionTitle},
+        );
       }
       _studySegmentStart = restart ? DateTime.now() : null;
     } else if (restart) {
       _studySegmentStart = DateTime.now();
     }
+  }
+
+  void _resetCardMetrics() {
+    _cardShownAt = DateTime.now();
+    _cardFlipped = false;
+    _cardFlipCount = 0;
+    _cardTtsCount = 0;
   }
 
   @override
@@ -195,16 +214,34 @@ class _FlashcardPageState extends State<FlashcardPage>
       }
     }
 
+    if (_sessionId != null) {
+      widget.store.finishStudySession(_sessionId!, completed: _completed);
+    }
+
     _queue = list;
     _currentIndex = list.isEmpty ? 0 : startIndex.clamp(0, list.length - 1);
     _knownInSession = known;
     _forgotInSession = forgot;
     _sessionForgottenIds.clear();
+    _seenWordKeysInSession.clear();
     _undoStack.clear();
     _completed = _queue.isEmpty;
     _dragOffset = Offset.zero;
     _flipController.value = 0.0;
     _resetBackScroll();
+    _resetCardMetrics();
+
+    _sessionId = _completed
+        ? null
+        : widget.store.startStudySession(
+            source: StudyTimeSource.flashcard,
+            title: _sessionTitle,
+            scopeKey: widget.sequentialScopeKey,
+            order: order,
+            reverseMode: _reverseMode,
+            requeueEnabled: _requeueEnabled,
+            plannedCount: _queue.length,
+          );
 
     if (!_completed) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -220,6 +257,10 @@ class _FlashcardPageState extends State<FlashcardPage>
     WidgetsBinding.instance.removeObserver(this);
     _studyFlushTimer?.cancel();
     _flushStudyTime(restart: false);
+    if (_sessionId != null) {
+      widget.store.finishStudySession(_sessionId!, completed: _completed);
+      _sessionId = null;
+    }
     unawaited(widget.tts.stop());
     _focusNode.dispose();
     _backScrollController.dispose();
@@ -239,14 +280,29 @@ class _FlashcardPageState extends State<FlashcardPage>
     final entry = _currentEntry;
     if (entry == null) return;
     if ((isFront && !_reverseMode) || (!isFront && _reverseMode)) {
-      _speakCurrent();
+      _speakCurrent(manual: false);
     }
   }
 
-  void _speakCurrent() {
+  void _speakCurrent({bool manual = true}) {
     final entry = _currentEntry;
     if (entry == null) return;
+    _cardTtsCount++;
     final settings = widget.store.settings;
+    if (manual) {
+      widget.store.logInteraction(
+        type: 'tts_play',
+        source: StudyTimeSource.flashcard.wireName,
+        sessionId: _sessionId,
+        scopeKey: widget.sequentialScopeKey,
+        entry: entry,
+        meta: {
+          'accent': settings.accent,
+          'rate': settings.speechRate,
+          'manual': true,
+        },
+      );
+    }
     unawaited(
       widget.tts.speak(
         entry.word,
@@ -259,11 +315,13 @@ class _FlashcardPageState extends State<FlashcardPage>
   void _toggleFlip() {
     if (_isAnimatingOut || _completed) return;
     HapticFeedback.selectionClick();
+    _cardFlipped = true;
+    _cardFlipCount++;
     if (_flipController.value < 0.5) {
       _resetBackScroll();
       _flipController.forward();
       if (_reverseMode && _autoSpeak) {
-        _speakCurrent();
+        _speakCurrent(manual: false);
       }
     } else {
       _flipController.reverse();
@@ -273,10 +331,22 @@ class _FlashcardPageState extends State<FlashcardPage>
   Future<void> _commitDecision({
     required bool forgot,
     bool fromSwipe = false,
+    String? inputMethod,
   }) async {
     if (_isAnimatingOut || _completed) return;
     final entry = _currentEntry;
     if (entry == null) return;
+
+    final responseMs = DateTime.now()
+        .difference(_cardShownAt)
+        .inMilliseconds
+        .clamp(0, 600000);
+    final wasFlipped = _cardFlipped;
+    final flipCount = _cardFlipCount;
+    final ttsCount = _cardTtsCount;
+    final isRequeued = _seenWordKeysInSession.contains(entry.wordKey);
+    final effectiveMethod =
+        inputMethod ?? (fromSwipe ? 'swipe' : 'button');
 
     _isAnimatingOut = true;
     if (forgot) {
@@ -301,8 +371,37 @@ class _FlashcardPageState extends State<FlashcardPage>
     final prevForgottenIds = Set<String>.from(_sessionForgottenIds);
 
     final record = forgot
-        ? widget.store.markForgot(entry.wordKey)
-        : widget.store.markKnown(entry.wordKey);
+        ? widget.store.markForgot(
+            entry.wordKey,
+            entry: entry,
+            sessionId: _sessionId,
+            scopeKey: widget.sequentialScopeKey,
+            order: _order,
+            responseMs: responseMs,
+            flipped: wasFlipped,
+            flipCount: flipCount,
+            ttsCount: ttsCount,
+            inputMethod: effectiveMethod,
+            reverseMode: _reverseMode,
+            requeueEnabled: _requeueEnabled,
+            isRequeued: isRequeued,
+          )
+        : widget.store.markKnown(
+            entry.wordKey,
+            entry: entry,
+            sessionId: _sessionId,
+            scopeKey: widget.sequentialScopeKey,
+            order: _order,
+            responseMs: responseMs,
+            flipped: wasFlipped,
+            flipCount: flipCount,
+            ttsCount: ttsCount,
+            inputMethod: effectiveMethod,
+            reverseMode: _reverseMode,
+            requeueEnabled: _requeueEnabled,
+            isRequeued: isRequeued,
+          );
+    _seenWordKeysInSession.add(entry.wordKey);
 
     _undoStack.add(
       _SessionUndoStep(
@@ -329,11 +428,15 @@ class _FlashcardPageState extends State<FlashcardPage>
     _dragOffset = Offset.zero;
     _flipController.value = 0.0;
     _resetBackScroll();
+    _resetCardMetrics();
     _isAnimatingOut = false;
 
     if (_currentIndex >= _queue.length) {
       _completed = true;
       _flushStudyTime(restart: false);
+      if (_sessionId != null) {
+        widget.store.finishStudySession(_sessionId!, completed: true);
+      }
       widget.store.clearSessionSnapshot();
       if (_order == StudyOrder.original && widget.sequentialScopeKey != null) {
         widget.store.saveSequentialCursor(widget.sequentialScopeKey!, 0);
@@ -386,6 +489,7 @@ class _FlashcardPageState extends State<FlashcardPage>
       _flipController.value = 0.0;
     });
     _resetBackScroll();
+    _resetCardMetrics();
     _saveSnapshot();
     if (_order == StudyOrder.original && widget.sequentialScopeKey != null) {
       widget.store.saveSequentialCursor(
@@ -456,7 +560,13 @@ class _FlashcardPageState extends State<FlashcardPage>
     if (!mounted) return;
     _focusNode.requestFocus();
     if (saved != null) {
-      widget.store.updateNote(entry.wordKey, saved);
+      widget.store.updateNote(
+        entry.wordKey,
+        saved,
+        source: StudyTimeSource.flashcard.wireName,
+        sessionId: _sessionId,
+        entry: entry,
+      );
     }
   }
 
@@ -497,21 +607,26 @@ class _FlashcardPageState extends State<FlashcardPage>
         key == LogicalKeyboardKey.keyA ||
         key == LogicalKeyboardKey.digit1 ||
         key == LogicalKeyboardKey.keyJ) {
-      unawaited(_commitDecision(forgot: true));
+      unawaited(_commitDecision(forgot: true, inputMethod: 'keyboard'));
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowRight ||
         key == LogicalKeyboardKey.keyD ||
         key == LogicalKeyboardKey.digit2 ||
         key == LogicalKeyboardKey.keyK) {
-      unawaited(_commitDecision(forgot: false));
+      unawaited(_commitDecision(forgot: false, inputMethod: 'keyboard'));
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.keyS || key == LogicalKeyboardKey.keyF) {
       final entry = _currentEntry;
       if (entry != null) {
         HapticFeedback.selectionClick();
-        widget.store.toggleStar(entry.wordKey);
+        widget.store.toggleStar(
+          entry.wordKey,
+          source: StudyTimeSource.flashcard.wireName,
+          sessionId: _sessionId,
+          entry: entry,
+        );
       }
       return KeyEventResult.handled;
     }
@@ -905,7 +1020,12 @@ class _FlashcardPageState extends State<FlashcardPage>
             tooltip: progress.starred ? '取消收藏 (S)' : '收藏词条 (S)',
             onPressed: () {
               HapticFeedback.selectionClick();
-              widget.store.toggleStar(entry.wordKey);
+              widget.store.toggleStar(
+                entry.wordKey,
+                source: StudyTimeSource.flashcard.wireName,
+                sessionId: _sessionId,
+                entry: entry,
+              );
             },
             icon: Icon(
               progress.starred ? Icons.star_rounded : Icons.star_border_rounded,
@@ -1149,7 +1269,12 @@ class _FlashcardPageState extends State<FlashcardPage>
                           ),
                           onPressed: () {
                             HapticFeedback.selectionClick();
-                            widget.store.toggleMastered(entry.wordKey);
+                            widget.store.toggleMastered(
+                              entry.wordKey,
+                              source: StudyTimeSource.flashcard.wireName,
+                              sessionId: _sessionId,
+                              entry: entry,
+                            );
                           },
                         ),
                       ),

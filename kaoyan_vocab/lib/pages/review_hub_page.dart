@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -31,21 +32,37 @@ enum _HubSort {
   final String label;
 }
 
+/// Two-layer self-test mask mode:
+/// - [off]: both mnemonic & translation visible
+/// - [all]: both mnemonic & translation masked (row tap peels layer 1 mnemonic -> layer 2 translation)
+/// - [meaningOnly]: mnemonic visible, translation masked (row tap peels translation)
+enum _MaskMode {
+  off('遮罩'),
+  all('全遮'),
+  meaningOnly('显助记');
+
+  const _MaskMode(this.label);
+  final String label;
+}
+
 class ReviewHubPage extends StatefulWidget {
   const ReviewHubPage({
     super.key,
     required this.store,
     required this.tts,
+    this.isActive = true,
   });
 
   final VocabStore store;
   final TtsService tts;
+  final bool isActive;
 
   @override
   State<ReviewHubPage> createState() => _ReviewHubPageState();
 }
 
-class _ReviewHubPageState extends State<ReviewHubPage> {
+class _ReviewHubPageState extends State<ReviewHubPage>
+    with WidgetsBindingObserver {
   final TextEditingController _searchCtrl = TextEditingController();
 
   _HubCategory _category = _HubCategory.errors;
@@ -58,14 +75,176 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
   bool _onlyWithNote = false;
   bool _filtersExpanded = false;
 
-  bool _maskMeanings = false;
-  final Set<String> _revealedWordKeys = {};
+  _MaskMode _maskMode = _MaskMode.off;
+  /// Per-word reveal level when masking is active:
+  /// 0 = fully masked, 1 = mnemonic shown (meaning still masked), 2 = fully revealed.
+  final Map<String, int> _revealStageByWordKey = {};
   final Set<int> _expandedAllUnits = {1};
   int? _browseUnit;
   int? _browseLesson;
 
+  DateTime? _dwellSegmentStart;
+  Timer? _dwellFlushTimer;
+  String? _reviewSessionId;
+  bool _inSubRoute = false;
+  bool _appResumed = true;
+
+  bool get _shouldTrackDwell => widget.isActive && !_inSubRoute && _appResumed;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _syncDwellTracking();
+  }
+
+  @override
+  void didUpdateWidget(covariant ReviewHubPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isActive != widget.isActive) {
+      if (!widget.isActive) {
+        _stopDwellTracking(endSession: true);
+      } else {
+        _syncDwellTracking();
+      }
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _appResumed = true;
+      _syncDwellTracking();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached) {
+      _appResumed = false;
+      _stopDwellTracking(endSession: false);
+    }
+  }
+
+  String _currentScopeKey() {
+    if (_category == _HubCategory.all) {
+      if (_browseLesson != null) return 'review:lesson:$_browseLesson';
+      if (_browseUnit != null) return 'review:unit:$_browseUnit';
+    }
+    return 'review:${_category.name}';
+  }
+
+  Map<String, dynamic> _currentDwellMeta() => {
+    'category': _category.name,
+    'maskMode': _maskMode.name,
+    if (_browseUnit != null) 'browseUnit': _browseUnit,
+    if (_browseLesson != null) 'browseLesson': _browseLesson,
+    if (_minForgetCount > 0) 'minForgetCount': _minForgetCount,
+  };
+
+  void _speakEntry(VocabEntry entry) {
+    widget.store.logInteraction(
+      type: 'tts_play',
+      source: StudyTimeSource.reviewHub.wireName,
+      sessionId: _reviewSessionId,
+      scopeKey: _currentScopeKey(),
+      entry: entry,
+      meta: {
+        'accent': widget.store.settings.accent,
+        'rate': widget.store.settings.speechRate,
+      },
+    );
+    unawaited(
+      widget.tts.speak(
+        entry.word,
+        accent: widget.store.settings.accent,
+        rate: widget.store.settings.speechRate,
+      ),
+    );
+  }
+
+  int _effectiveRevealStage(String wordKey) {
+    switch (_maskMode) {
+      case _MaskMode.off:
+        return 2;
+      case _MaskMode.all:
+        return _revealStageByWordKey[wordKey] ?? 0;
+      case _MaskMode.meaningOnly:
+        return _revealStageByWordKey[wordKey] ?? 1;
+    }
+  }
+
+  void _syncDwellTracking() {
+    if (!_shouldTrackDwell) {
+      _stopDwellTracking(endSession: false);
+      return;
+    }
+    if (_reviewSessionId == null && widget.store.initialized) {
+      _reviewSessionId = widget.store.startStudySession(
+        source: StudyTimeSource.reviewHub,
+        title: '词本 · ${_category.label}',
+        scopeKey: _currentScopeKey(),
+        meta: _currentDwellMeta(),
+      );
+    }
+    _dwellSegmentStart ??= DateTime.now();
+    _dwellFlushTimer ??= Timer.periodic(
+      const Duration(seconds: 10),
+      (_) => _flushDwellTime(restart: _shouldTrackDwell),
+    );
+  }
+
+  void _flushDwellTime({bool restart = false}) {
+    final start = _dwellSegmentStart;
+    if (start != null) {
+      final secs = DateTime.now().difference(start).inSeconds;
+      if (secs > 0) {
+        if (_reviewSessionId == null && widget.store.initialized) {
+          _reviewSessionId = widget.store.startStudySession(
+            source: StudyTimeSource.reviewHub,
+            title: '词本 · ${_category.label}',
+            scopeKey: _currentScopeKey(),
+            meta: _currentDwellMeta(),
+          );
+        }
+        widget.store.recordStudySeconds(
+          math.min(secs, 120),
+          source: StudyTimeSource.reviewHub,
+          sessionId: _reviewSessionId,
+          scopeKey: _currentScopeKey(),
+          meta: _currentDwellMeta(),
+        );
+      }
+      _dwellSegmentStart = restart ? DateTime.now() : null;
+    } else if (restart) {
+      _dwellSegmentStart = DateTime.now();
+    }
+  }
+
+  void _stopDwellTracking({required bool endSession}) {
+    _dwellFlushTimer?.cancel();
+    _dwellFlushTimer = null;
+    _flushDwellTime(restart: false);
+    if (endSession && _reviewSessionId != null) {
+      widget.store.finishStudySession(_reviewSessionId!, completed: true);
+      _reviewSessionId = null;
+    }
+  }
+
+  Future<void> _pushFlashcardRoute(MaterialPageRoute<void> route) async {
+    _inSubRoute = true;
+    _stopDwellTracking(endSession: false);
+    try {
+      await Navigator.of(context).push(route);
+    } finally {
+      _inSubRoute = false;
+      if (mounted) {
+        _syncDwellTracking();
+      }
+    }
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _stopDwellTracking(endSession: true);
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -94,7 +273,7 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
       _onlyStarred = false;
       _hideMastered = _category == _HubCategory.errors;
       _onlyWithNote = false;
-      _revealedWordKeys.clear();
+      _revealStageByWordKey.clear();
     });
   }
 
@@ -112,18 +291,20 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
             sequentialScopeKey != null)
         ? widget.store.nextSequentialIndex(sequentialScopeKey, entries)
         : 0;
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => FlashcardPage(
-          store: widget.store,
-          tts: widget.tts,
-          title: title,
-          entries: entries,
-          order: effectiveOrder,
-          requeueEnabled: settings.requeueForgotten,
-          reverseMode: settings.reverseMode,
-          initialIndex: effectiveStart,
-          sequentialScopeKey: sequentialScopeKey,
+    unawaited(
+      _pushFlashcardRoute(
+        MaterialPageRoute<void>(
+          builder: (_) => FlashcardPage(
+            store: widget.store,
+            tts: widget.tts,
+            title: title,
+            entries: entries,
+            order: effectiveOrder,
+            requeueEnabled: settings.requeueForgotten,
+            reverseMode: settings.reverseMode,
+            initialIndex: effectiveStart,
+            sequentialScopeKey: sequentialScopeKey,
+          ),
         ),
       ),
     );
@@ -346,18 +527,20 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
       final startIdx = (selectedOrder == StudyOrder.original && scopeKey != null)
           ? widget.store.nextSequentialIndex(scopeKey, entries)
           : 0;
-      Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => FlashcardPage(
-            store: widget.store,
-            tts: widget.tts,
-            title: deckTitle,
-            entries: entries,
-            order: selectedOrder,
-            requeueEnabled: requeue,
-            reverseMode: reverse,
-            initialIndex: startIdx,
-            sequentialScopeKey: scopeKey,
+      unawaited(
+        _pushFlashcardRoute(
+          MaterialPageRoute<void>(
+            builder: (_) => FlashcardPage(
+              store: widget.store,
+              tts: widget.tts,
+              title: deckTitle,
+              entries: entries,
+              order: selectedOrder,
+              requeueEnabled: requeue,
+              reverseMode: reverse,
+              initialIndex: startIdx,
+              sequentialScopeKey: scopeKey,
+            ),
           ),
         ),
       );
@@ -367,6 +550,13 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
   Future<void> _showWordDetailSheet(VocabEntry entry) async {
     final ds = widget.store.dataset;
     final allLocations = ds?.entriesByWordKey[entry.wordKey] ?? [entry];
+    widget.store.logInteraction(
+      type: 'word_inspect',
+      source: StudyTimeSource.reviewHub.wireName,
+      sessionId: _reviewSessionId,
+      scopeKey: _currentScopeKey(),
+      entry: entry,
+    );
 
     await showModalBottomSheet<void>(
       context: context,
@@ -409,6 +599,16 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
                         ),
                         IconButton.filledTonal(
                           onPressed: () {
+                            widget.store.logInteraction(
+                              type: 'tts_play',
+                              source: StudyTimeSource.reviewHub.wireName,
+                              sessionId: _reviewSessionId,
+                              entry: entry,
+                              meta: {
+                                'accent': widget.store.settings.accent,
+                                'rate': widget.store.settings.speechRate,
+                              },
+                            );
                             unawaited(
                               widget.tts.speak(
                                 entry.word,
@@ -423,7 +623,12 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
                         IconButton.filledTonal(
                           onPressed: () {
                             HapticFeedback.selectionClick();
-                            widget.store.toggleStar(entry.wordKey);
+                            widget.store.toggleStar(
+                              entry.wordKey,
+                              source: StudyTimeSource.reviewHub.wireName,
+                              sessionId: _reviewSessionId,
+                              entry: entry,
+                            );
                           },
                           icon: Icon(
                             progress.starred
@@ -552,7 +757,12 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
                             child: FilledButton.tonal(
                               onPressed: () {
                                 HapticFeedback.selectionClick();
-                                widget.store.toggleMastered(entry.wordKey);
+                                widget.store.toggleMastered(
+                                  entry.wordKey,
+                                  source: StudyTimeSource.reviewHub.wireName,
+                                  sessionId: _reviewSessionId,
+                                  entry: entry,
+                                );
                               },
                               child: Text(
                                 progress.mastered ? '取消攻克' : '已攻克',
@@ -583,8 +793,11 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
                                 ),
                               );
                               if (ok == true) {
-                                widget.store
-                                    .resetWordForgetCount(entry.wordKey);
+                                widget.store.resetWordForgetCount(
+                                  entry.wordKey,
+                                  source: StudyTimeSource.reviewHub.wireName,
+                                  entry: entry,
+                                );
                               }
                             },
                             icon: const Icon(Icons.restart_alt_rounded),
@@ -595,15 +808,17 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
                           child: FilledButton(
                             onPressed: () {
                               Navigator.of(ctx).pop();
-                              Navigator.of(context).push(
-                                MaterialPageRoute<void>(
-                                  builder: (_) => FlashcardPage(
-                                    store: widget.store,
-                                    tts: widget.tts,
-                                    title: entry.word,
-                                    entries: [entry],
-                                    order: StudyOrder.original,
-                                    requeueEnabled: false,
+                              unawaited(
+                                _pushFlashcardRoute(
+                                  MaterialPageRoute<void>(
+                                    builder: (_) => FlashcardPage(
+                                      store: widget.store,
+                                      tts: widget.tts,
+                                      title: entry.word,
+                                      entries: [entry],
+                                      order: StudyOrder.original,
+                                      requeueEnabled: false,
+                                    ),
                                   ),
                                 ),
                               );
@@ -659,7 +874,13 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
     );
     ctrl.dispose();
     if (res != null) {
-      widget.store.updateNote(entry.wordKey, res);
+      widget.store.updateNote(
+        entry.wordKey,
+        res,
+        source: StudyTimeSource.reviewHub.wireName,
+        sessionId: _reviewSessionId,
+        entry: entry,
+      );
     }
   }
 
@@ -707,7 +928,7 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
             setState(() {
               _category = v;
               _hideMastered = v == _HubCategory.errors;
-              _revealedWordKeys.clear();
+              _revealStageByWordKey.clear();
               if (v != _HubCategory.all) {
                 _browseUnit = null;
                 _browseLesson = null;
@@ -953,14 +1174,13 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
                                         final entry = entries[start];
                                         final progress =
                                             store.progressFor(entry.wordKey);
-                                        final isMasked = _maskMeanings &&
-                                            !_revealedWordKeys
-                                                .contains(entry.wordKey);
+                                        final revealStage =
+                                            _effectiveRevealStage(entry.wordKey);
                                         return _buildWordRow(
                                           context,
                                           entry,
                                           progress,
-                                          isMasked,
+                                          revealStage,
                                         );
                                       },
                                     )
@@ -988,17 +1208,15 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
                                                             store.progressFor(
                                                           entry.wordKey,
                                                         );
-                                                        final isMasked =
-                                                            _maskMeanings &&
-                                                                !_revealedWordKeys
-                                                                    .contains(
-                                                                  entry.wordKey,
-                                                                );
+                                                        final revealStage =
+                                                            _effectiveRevealStage(
+                                                          entry.wordKey,
+                                                        );
                                                         return _buildWordRow(
                                                           context,
                                                           entry,
                                                           progress,
-                                                          isMasked,
+                                                          revealStage,
                                                         );
                                                       },
                                                     )
@@ -1042,9 +1260,11 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
                     line: 1001,
                     layer: 10,
                     child: Material(
-                      color: _maskMeanings
-                          ? scheme.primaryContainer
-                          : scheme.surfaceContainerHigh,
+                      color: _maskMode == _MaskMode.off
+                          ? scheme.surfaceContainerHigh
+                          : (_maskMode == _MaskMode.all
+                                ? scheme.primaryContainer
+                                : scheme.tertiaryContainer),
                       shape: const StadiumBorder(),
                       clipBehavior: Clip.antiAlias,
                       child: InkWell(
@@ -1052,8 +1272,12 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
                         onTap: () {
                           HapticFeedback.selectionClick();
                           setState(() {
-                            _maskMeanings = !_maskMeanings;
-                            _revealedWordKeys.clear();
+                            _maskMode = switch (_maskMode) {
+                              _MaskMode.off => _MaskMode.all,
+                              _MaskMode.all => _MaskMode.meaningOnly,
+                              _MaskMode.meaningOnly => _MaskMode.off,
+                            };
+                            _revealStageByWordKey.clear();
                           });
                         },
                         child: Padding(
@@ -1065,24 +1289,30 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Icon(
-                                _maskMeanings
-                                    ? Icons.visibility_off_rounded
-                                    : Icons.visibility_outlined,
+                                _maskMode == _MaskMode.off
+                                    ? Icons.visibility_outlined
+                                    : (_maskMode == _MaskMode.all
+                                          ? Icons.visibility_off_rounded
+                                          : Icons.lightbulb_outline_rounded),
                                 size: 16,
-                                color: _maskMeanings
-                                    ? scheme.onPrimaryContainer
-                                    : scheme.onSurfaceVariant,
+                                color: _maskMode == _MaskMode.off
+                                    ? scheme.onSurfaceVariant
+                                    : (_maskMode == _MaskMode.all
+                                          ? scheme.onPrimaryContainer
+                                          : scheme.onTertiaryContainer),
                               ),
                               const SizedBox(width: 5),
                               Text(
-                                '遮罩',
+                                _maskMode.label,
                                 style: Theme.of(context)
                                     .textTheme
                                     .labelSmall
                                     ?.copyWith(
-                                      color: _maskMeanings
-                                          ? scheme.onPrimaryContainer
-                                          : scheme.onSurfaceVariant,
+                                      color: _maskMode == _MaskMode.off
+                                          ? scheme.onSurfaceVariant
+                                          : (_maskMode == _MaskMode.all
+                                                ? scheme.onPrimaryContainer
+                                                : scheme.onTertiaryContainer),
                                       fontWeight: FontWeight.w600,
                                     ),
                               ),
@@ -1396,7 +1626,7 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
                   _browseLesson = null;
                   _browseUnit = null;
                   _minForgetCount = 0;
-                  _revealedWordKeys.clear();
+                  _revealStageByWordKey.clear();
                 });
               },
               child: Padding(
@@ -1671,7 +1901,7 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
                                           _browseLesson = null;
                                           _minForgetCount = 1;
                                           _hideMastered = true;
-                                          _revealedWordKeys.clear();
+                                          _revealStageByWordKey.clear();
                                         });
                                       },
                                       child: Padding(
@@ -1727,7 +1957,7 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
                               _browseUnit = unit.unit;
                               _browseLesson = null;
                               _minForgetCount = 0;
-                              _revealedWordKeys.clear();
+                              _revealStageByWordKey.clear();
                             });
                           },
                           child: Padding(
@@ -1833,7 +2063,7 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
         _browseUnit = unit.unit;
         _browseLesson = lesson.lesson;
         _minForgetCount = 0;
-        _revealedWordKeys.clear();
+        _revealStageByWordKey.clear();
       });
     }
 
@@ -1926,7 +2156,7 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
     BuildContext context,
     VocabEntry entry,
     WordProgress progress,
-    bool isMasked,
+    int revealStage,
   ) {
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
@@ -1948,6 +2178,10 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
       auxIsPersonalNote = false;
     }
 
+    final hasAux = auxText.isNotEmpty;
+    final isMeaningMasked = revealStage < 2;
+    final isAuxMasked = revealStage < 1;
+
     return UiInspectTag(
       page: '词本页',
       label: '词条列表行',
@@ -1956,14 +2190,40 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
       line: 1845,
       child: InkWell(
         onTap: () {
-        if (_maskMeanings) {
-          setState(() {
-            if (!_revealedWordKeys.add(entry.wordKey)) {
-              _revealedWordKeys.remove(entry.wordKey);
+        if (_maskMode != _MaskMode.off) {
+          final int nextStage;
+          if (_maskMode == _MaskMode.all) {
+            if (revealStage == 0) {
+              // Layer 1: show mnemonic first (if present), otherwise jump straight to translation.
+              nextStage = hasAux ? 1 : 2;
+            } else if (revealStage == 1) {
+              // Layer 2: reveal translation as well.
+              nextStage = 2;
+            } else {
+              nextStage = 0;
             }
+          } else {
+            // meaningOnly: mnemonic is already visible (stage 1), toggle translation (stage 2).
+            nextStage = revealStage >= 2 ? 1 : 2;
+          }
+          setState(() {
+            _revealStageByWordKey[entry.wordKey] = nextStage;
           });
+          widget.store.logInteraction(
+            type: 'meaning_reveal',
+            source: StudyTimeSource.reviewHub.wireName,
+            sessionId: _reviewSessionId,
+            scopeKey: _currentScopeKey(),
+            entry: entry,
+            meta: {
+              'maskMode': _maskMode.name,
+              'stage': nextStage,
+              'mnemonicVisible': nextStage >= 1,
+              'meaningVisible': nextStage >= 2,
+            },
+          );
         } else {
-          unawaited(_showWordDetailSheet(entry));
+          _speakEntry(entry);
         }
       },
       onLongPress: () => unawaited(_showWordDetailSheet(entry)),
@@ -2030,7 +2290,7 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
                       ],
                       const SizedBox(width: 8),
                       Expanded(
-                        child: isMasked
+                        child: isMeaningMasked
                             ? Align(
                                 alignment: Alignment.centerLeft,
                                 child: Container(
@@ -2054,20 +2314,36 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
                       ),
                     ],
                   ),
-                  if (!isMasked && auxText.isNotEmpty) ...[
+                  if (hasAux) ...[
                     const SizedBox(height: 2),
-                    Text(
-                      auxIsPersonalNote ? '笔记：$auxText' : auxText,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: textTheme.bodySmall?.copyWith(
-                        fontSize: 11.5,
-                        height: 1.3,
-                        color: auxIsPersonalNote
-                            ? scheme.tertiary
-                            : scheme.primary.withValues(alpha: 0.85),
+                    if (isAuxMasked)
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Container(
+                          height: 12,
+                          width: 112,
+                          margin: const EdgeInsets.symmetric(vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: scheme.primaryContainer.withValues(
+                              alpha: 0.45,
+                            ),
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                        ),
+                      )
+                    else
+                      Text(
+                        auxIsPersonalNote ? '笔记：$auxText' : auxText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: textTheme.bodySmall?.copyWith(
+                          fontSize: 11.5,
+                          height: 1.3,
+                          color: auxIsPersonalNote
+                              ? scheme.tertiary
+                              : scheme.primary.withValues(alpha: 0.85),
+                        ),
                       ),
-                    ),
                   ],
                 ],
               ),
@@ -2078,15 +2354,7 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
               child: IconButton(
                 padding: EdgeInsets.zero,
                 constraints: const BoxConstraints(),
-                onPressed: () {
-                  unawaited(
-                    widget.tts.speak(
-                      entry.word,
-                      accent: widget.store.settings.accent,
-                      rate: widget.store.settings.speechRate,
-                    ),
-                  );
-                },
+                onPressed: () => _speakEntry(entry),
                 icon: Icon(
                   Icons.volume_up_rounded,
                   size: 17,
@@ -2102,7 +2370,12 @@ class _ReviewHubPageState extends State<ReviewHubPage> {
                 constraints: const BoxConstraints(),
                 onPressed: () {
                   HapticFeedback.selectionClick();
-                  widget.store.toggleStar(entry.wordKey);
+                  widget.store.toggleStar(
+                    entry.wordKey,
+                    source: StudyTimeSource.reviewHub.wireName,
+                    sessionId: _reviewSessionId,
+                    entry: entry,
+                  );
                 },
                 icon: Icon(
                   progress.starred

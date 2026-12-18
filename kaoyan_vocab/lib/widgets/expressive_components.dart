@@ -994,16 +994,19 @@ class ExpressiveConnectedGroup<T> extends StatelessWidget {
     required this.selectedValue,
     required this.onChanged,
     this.compact = false,
+    this.height,
   });
 
   final List<ExpressiveSegmentItem<T>> items;
   final T selectedValue;
   final ValueChanged<T> onChanged;
   final bool compact;
+  final double? height;
 
   @override
   Widget build(BuildContext context) {
-    final height = compact ? 42.0 : 44.0;
+    final effectiveHeight = height ?? (compact ? 42.0 : 44.0);
+    final isSlim = effectiveHeight <= 34.0;
     final groupDesc = items.map((e) => e.label).join('|');
     return UiInspectTag(
       page: '共享组件',
@@ -1021,8 +1024,9 @@ class ExpressiveConnectedGroup<T> extends StatelessWidget {
                 selected: items[i].value == selectedValue,
                 isFirst: i == 0,
                 isLast: i == items.length - 1,
-                height: height,
-                compactLayout: items.length >= 4,
+                height: effectiveHeight,
+                compactLayout: items.length >= 4 || isSlim,
+                slim: isSlim,
                 onTap: () {
                   HapticFeedback.selectionClick();
                   onChanged(items[i].value);
@@ -1044,6 +1048,7 @@ class _ExpressiveSegmentButton<T> extends StatefulWidget {
     required this.isLast,
     required this.height,
     required this.compactLayout,
+    this.slim = false,
     required this.onTap,
   });
 
@@ -1053,6 +1058,7 @@ class _ExpressiveSegmentButton<T> extends StatefulWidget {
   final bool isLast;
   final double height;
   final bool compactLayout;
+  final bool slim;
   final VoidCallback onTap;
 
   @override
@@ -1071,8 +1077,8 @@ class _ExpressiveSegmentButtonState<T>
 
   double _targetInnerRadius() {
     if (widget.selected) return _maxCorner;
-    if (_pressed) return math.min(_maxCorner * 0.65, 14.0);
-    return 8.0;
+    if (_pressed) return math.min(_maxCorner * 0.65, widget.slim ? 10.0 : 14.0);
+    return widget.slim ? 6.0 : 8.0;
   }
 
   @override
@@ -2018,8 +2024,6 @@ class _ExpressiveNavShellState extends State<ExpressiveNavShell>
                   color: scheme.surfaceContainer,
                   child: Column(
                     children: [
-                      const SizedBox(height: 18),
-                      const KaoyanLogoMark(size: 40),
                       const Spacer(),
                       for (var i = 0; i < widget.destinations.length; i++) ...[
                         if (i > 0) const SizedBox(height: 10),
@@ -2039,7 +2043,6 @@ class _ExpressiveNavShellState extends State<ExpressiveNavShell>
                         ),
                       ],
                       const Spacer(),
-                      const SizedBox(height: 24),
                     ],
                   ),
                 ),
@@ -2141,8 +2144,10 @@ class _ClassicM3NavBarItem extends StatefulWidget {
 class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
     with TickerProviderStateMixin {
   static const Curve _pillExpandCurve = Cubic(0.18, 0.88, 0.24, 1.0);
+  static const Curve _pillCollapseCurve = Curves.easeInCubic;
 
   late final AnimationController _pillCtrl;
+  late final AnimationController _rippleCtrl;
   late final AnimationController _pressCtrl;
   late final AnimationController _bounceCtrl;
   int _bounceGen = 0;
@@ -2153,7 +2158,13 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
     _pillCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 420),
+      reverseDuration: const Duration(milliseconds: 150),
       value: widget.selected ? 1.0 : 0.0,
+    );
+    _rippleCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 420),
+      value: 1.0,
     );
     _pressCtrl = AnimationController.unbounded(vsync: this, value: 1.0);
     _bounceCtrl = AnimationController.unbounded(vsync: this, value: 1.0);
@@ -2177,9 +2188,12 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
     if (oldWidget.selected != widget.selected) {
       if (widget.selected) {
         _pillCtrl.forward();
+        _rippleCtrl.forward(from: 0.0);
         _playSelectBounce();
       } else {
         _pillCtrl.reverse();
+        _rippleCtrl.stop();
+        _rippleCtrl.value = 1.0;
         _bounceGen++;
         _bounceCtrl.value = 1.0;
       }
@@ -2189,6 +2203,7 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
   @override
   void dispose() {
     _pillCtrl.dispose();
+    _rippleCtrl.dispose();
     _pressCtrl.dispose();
     _bounceCtrl.dispose();
     super.dispose();
@@ -2237,28 +2252,100 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
               mainAxisSize: MainAxisSize.min,
               children: [
                 AnimatedBuilder(
-                  animation: Listenable.merge([_pillCtrl, _pressCtrl, _bounceCtrl]),
+                  animation: Listenable.merge([
+                    _pillCtrl,
+                    _rippleCtrl,
+                    _pressCtrl,
+                    _bounceCtrl,
+                  ]),
                   builder: (context, child) {
-                    final p = _pillExpandCurve.transform(_pillCtrl.value);
+                    final isCollapsing =
+                        _pillCtrl.status == AnimationStatus.reverse;
+                    final curve =
+                        isCollapsing ? _pillCollapseCurve : _pillExpandCurve;
+                    final p = curve.transform(_pillCtrl.value);
                     final pillW = 56.0 * (0.20 + 0.80 * p);
-                    final pillAlpha = (p * 1.8).clamp(0.0, 1.0);
+                    final pillAlpha = isCollapsing
+                        ? p.clamp(0.0, 1.0)
+                        : (p * 1.8).clamp(0.0, 1.0);
                     final scale = _pressCtrl.value * _bounceCtrl.value;
+
+                    final rt = _rippleCtrl.value;
+                    final showRipple = _rippleCtrl.isAnimating && rt < 0.995;
+                    final rippleEase = _pillExpandCurve.transform(rt);
+                    final outerWaveW = pillW + 14.0 * rippleEase;
+                    final outerWaveH = 30.0 + 12.0 * rippleEase;
+                    final outerWaveAlpha =
+                        (math.pow(1.0 - rt, 1.45) * 0.26).clamp(0.0, 1.0);
+                    final innerWaveRadius = 10.0 + 28.0 * rippleEase;
+                    final innerWaveAlpha =
+                        (math.pow(1.0 - rt, 1.35) * 0.22).clamp(0.0, 1.0);
 
                     return SizedBox(
                       width: 56,
                       height: 30,
                       child: Stack(
+                        clipBehavior: Clip.none,
                         alignment: Alignment.center,
                         children: [
-                          if (p > 0.005)
-                            Container(
-                              width: pillW,
-                              height: 30,
-                              decoration: BoxDecoration(
-                                color: scheme.secondaryContainer.withValues(
-                                  alpha: pillAlpha,
+                          if (showRipple && outerWaveAlpha > 0.005)
+                            OverflowBox(
+                              maxWidth: 80,
+                              maxHeight: 52,
+                              child: IgnorePointer(
+                                child: Container(
+                                  width: outerWaveW,
+                                  height: outerWaveH,
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(
+                                      outerWaveH / 2,
+                                    ),
+                                    color: scheme.primary.withValues(
+                                      alpha: outerWaveAlpha * 0.45,
+                                    ),
+                                    border: Border.all(
+                                      color: scheme.primary.withValues(
+                                        alpha: outerWaveAlpha,
+                                      ),
+                                      width: 1.5 * (1.0 - rt * 0.5),
+                                    ),
+                                  ),
                                 ),
-                                borderRadius: BorderRadius.circular(15),
+                              ),
+                            ),
+                          if (p > 0.005)
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(15),
+                              child: SizedBox(
+                                width: pillW,
+                                height: 30,
+                                child: Stack(
+                                  alignment: Alignment.center,
+                                  children: [
+                                    ColoredBox(
+                                      color: scheme.secondaryContainer
+                                          .withValues(alpha: pillAlpha),
+                                      child: const SizedBox.expand(),
+                                    ),
+                                    if (showRipple && innerWaveAlpha > 0.005)
+                                      IgnorePointer(
+                                        child: OverflowBox(
+                                          maxWidth: 96,
+                                          maxHeight: 96,
+                                          child: Container(
+                                            width: innerWaveRadius * 2,
+                                            height: innerWaveRadius * 2,
+                                            decoration: BoxDecoration(
+                                              shape: BoxShape.circle,
+                                              color: scheme.primary.withValues(
+                                                alpha: innerWaveAlpha,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
                               ),
                             ),
                           Transform.scale(scale: scale, child: child),

@@ -246,7 +246,11 @@ class _HomeShellState extends State<_HomeShell> {
 
         final pages = [
           CoursesPage(store: widget.store, tts: widget.tts),
-          ReviewHubPage(store: widget.store, tts: widget.tts),
+          ReviewHubPage(
+            store: widget.store,
+            tts: widget.tts,
+            isActive: _tabIndex == 1,
+          ),
           StatsPage(store: widget.store, tts: widget.tts),
           SettingsSyncPage(store: widget.store, tts: widget.tts),
         ];
@@ -254,7 +258,19 @@ class _HomeShellState extends State<_HomeShell> {
         return ExpressiveNavShell(
           destinations: destinations,
           currentIndex: _tabIndex,
-          onDestinationSelected: (i) => setState(() => _tabIndex = i),
+          onDestinationSelected: (i) {
+            if (i == _tabIndex) return;
+            final prev = _tabIndex;
+            setState(() => _tabIndex = i);
+            widget.store.logInteraction(
+              type: 'tab_switch',
+              source: destinations[i].kind.name,
+              meta: {
+                'from': destinations[prev].kind.name,
+                'to': destinations[i].kind.name,
+              },
+            );
+          },
           pages: pages,
         );
       },

@@ -7,6 +7,7 @@ import 'package:kaoyan_vocab/main.dart';
 import 'package:kaoyan_vocab/models/vocab_models.dart';
 import 'package:kaoyan_vocab/services/sync_service.dart';
 import 'package:kaoyan_vocab/services/vocab_store.dart';
+import 'package:kaoyan_vocab/widgets/expressive_components.dart';
 import 'package:kaoyan_vocab/widgets/ui_inspector.dart';
 
 void main() {
@@ -183,40 +184,219 @@ void main() {
     expect(v2.speechRate, 1.2);
   });
 
-  test('Dual error logic: overwrite for Courses vs cumulative for ReviewHub', () {
-    // 1. Forgotten once -> both latest (Courses) and cumulative (ReviewHub) are error
+  test('Dual error logic: recent-2 window for Courses vs cumulative for ReviewHub', () {
+    // 1. Forgotten once -> both Courses (recent-2) and ReviewHub (cumulative) are error
     final p1 = WordProgress(
       wordKey: 'ambition',
       forgetByDevice: const {'devA': 1},
+      recentOutcomes: const [
+        WordReviewOutcome(ts: 1000, forgot: true, deviceId: 'devA'),
+      ],
       lastForgotAt: 1000,
       lastKnownAt: 0,
     );
     expect(p1.isLatestError, isTrue);
     expect(p1.isActiveError, isTrue);
 
-    // 2. Later marked known -> Courses overwrite clears error, ReviewHub cumulative keeps it
+    // 2. Marked known ONCE -> looking back 2 attempts ([forgot, know]) still contains error!
     final p2 = p1.copyWith(
       knowByDevice: const {'devA': 1},
+      recentOutcomes: const [
+        WordReviewOutcome(ts: 1000, forgot: true, deviceId: 'devA'),
+        WordReviewOutcome(ts: 2000, forgot: false, deviceId: 'devA'),
+      ],
       lastKnownAt: 2000,
     );
-    expect(p2.isLatestError, isFalse);
+    expect(p2.isLatestError, isTrue);
     expect(p2.isActiveError, isTrue);
     expect(p2.forgetCount, 1);
 
-    // 3. Forgotten again later -> Courses overwrite sets back to error, cumulative increments
+    // 3. Marked known a SECOND consecutive time -> last 2 attempts ([know, know]) have no error
     final p3 = p2.copyWith(
-      forgetByDevice: const {'devA': 2},
-      lastForgotAt: 3000,
+      knowByDevice: const {'devA': 2},
+      recentOutcomes: const [
+        WordReviewOutcome(ts: 1000, forgot: true, deviceId: 'devA'),
+        WordReviewOutcome(ts: 2000, forgot: false, deviceId: 'devA'),
+        WordReviewOutcome(ts: 3000, forgot: false, deviceId: 'devA'),
+      ],
+      lastKnownAt: 3000,
     );
-    expect(p3.isLatestError, isTrue);
+    expect(p3.isLatestError, isFalse);
     expect(p3.isActiveError, isTrue);
-    expect(p3.forgetCount, 2);
 
-    // 4. Multi-device merge preserves latest lastKnownAt / lastForgotAt
-    final merged = WordProgress.merge(p2, p3);
-    expect(merged.lastForgotAt, 3000);
-    expect(merged.lastKnownAt, 2000);
+    // 4. Forgotten again later -> back in Courses error window immediately
+    final p4 = p3.copyWith(
+      forgetByDevice: const {'devA': 2},
+      recentOutcomes: const [
+        WordReviewOutcome(ts: 1000, forgot: true, deviceId: 'devA'),
+        WordReviewOutcome(ts: 2000, forgot: false, deviceId: 'devA'),
+        WordReviewOutcome(ts: 3000, forgot: false, deviceId: 'devA'),
+        WordReviewOutcome(ts: 4000, forgot: true, deviceId: 'devA'),
+      ],
+      lastForgotAt: 4000,
+    );
+    expect(p4.isLatestError, isTrue);
+    expect(p4.isActiveError, isTrue);
+    expect(p4.forgetCount, 2);
+
+    // 5. Multi-device merge preserves chronological recentOutcomes
+    final merged = WordProgress.merge(p3, p4);
+    expect(merged.lastForgotAt, 4000);
+    expect(merged.lastKnownAt, 3000);
+    expect(merged.recentOutcomes.length, 4);
     expect(merged.isLatestError, isTrue);
+  });
+
+  test('VocabStore records ReviewHub dwell time and detailed real-time telemetry', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = VocabStore();
+    await store.initialize();
+
+    // ReviewHub dwell time adds to totalStudySeconds and reviewHubSeconds
+    final reviewSessionId = store.startStudySession(
+      source: StudyTimeSource.reviewHub,
+      title: '词本 · 错词',
+      scopeKey: 'review:errors',
+    );
+    store.recordStudySeconds(
+      45,
+      source: StudyTimeSource.reviewHub,
+      sessionId: reviewSessionId,
+      scopeKey: 'review:errors',
+    );
+    expect(store.todayStudySeconds, 45);
+    expect(store.todayReviewHubSeconds, 45);
+    expect(store.todayFlashcardSeconds, 0);
+
+    // Flashcard session + recent-2 error window + detailed event logging
+    final fcSessionId = store.startStudySession(
+      source: StudyTimeSource.flashcard,
+      title: 'Lesson 1',
+      scopeKey: 'lesson:1',
+      order: StudyOrder.original,
+      plannedCount: 10,
+    );
+    store.markForgot(
+      'ambition',
+      sessionId: fcSessionId,
+      scopeKey: 'lesson:1',
+      responseMs: 2400,
+      flipped: true,
+      flipCount: 1,
+      ttsCount: 2,
+      inputMethod: 'swipe',
+    );
+    expect(store.progressFor('ambition').isLatestError, isTrue);
+
+    // First know -> still error (last 2: [forgot, know])
+    store.markKnown(
+      'ambition',
+      sessionId: fcSessionId,
+      scopeKey: 'lesson:1',
+      responseMs: 1100,
+      flipped: false,
+      inputMethod: 'keyboard',
+    );
+    expect(store.progressFor('ambition').isLatestError, isTrue);
+
+    // Second consecutive know -> cleared (last 2: [know, know])
+    store.markKnown(
+      'ambition',
+      sessionId: fcSessionId,
+      scopeKey: 'lesson:1',
+      responseMs: 850,
+      flipped: false,
+      inputMethod: 'button',
+    );
+    expect(store.progressFor('ambition').isLatestError, isFalse);
+
+    store.finishStudySession(fcSessionId, completed: true);
+
+    expect(store.telemetryEvents.where((e) => e.type == 'review').length, 3);
+    expect(store.telemetryEvents.where((e) => e.type == 'dwell').length, 1);
+    expect(store.studySessions.length, 2);
+
+    // Backup round-trip preserves telemetry events and sessions
+    final backup = store.exportBackupJson();
+    final store2 = VocabStore();
+    await store2.initialize();
+    await store2.importBackupJson(backup, replace: true);
+    expect(store2.todayReviewHubSeconds, 45);
+    expect(store2.telemetryEvents.length, store.telemetryEvents.length);
+    expect(store2.studySessions.length, store.studySessions.length);
+  });
+
+  testWidgets('Wide layout hides nav logo and StatsPage renders uniform heatmap + slim D|W|M',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final store = VocabStore();
+    await tester.runAsync(() => store.initialize());
+    await tester.pumpWidget(KaoyanVocabApp(store: store));
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // 1. Logo must NOT appear in the top-left navigation rail
+    expect(find.byType(KaoyanLogoMark), findsNothing);
+
+    // 2. Navigate to Stats tab
+    await tester.tap(find.text('统计'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+
+    // 3. Cumulative card has D|W|M (2 sets of D|W|M total) and no "累计 N 词" badge
+    expect(find.text('D'), findsNWidgets(2));
+    expect(find.text('W'), findsNWidgets(2));
+    expect(find.text('M'), findsNWidgets(2));
+    expect(find.textContaining('累计 '), findsNothing);
+    expect(find.text('学习热图'), findsOneWidget);
+
+    // 4. Switch to ReviewHub tab and verify dwell-time tracking & 2-layer mask + tap-to-speak
+    store.markForgot('ambition');
+    await tester.tap(find.text('词本'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('错词'), findsOneWidget);
+
+    // Tap word row when unmasked -> plays TTS directly, does NOT open word detail sheet
+    final wordFinder = find.text('ambition');
+    if (wordFinder.evaluate().isNotEmpty) {
+      final beforeTts =
+          store.telemetryEvents.where((e) => e.type == 'tts_play').length;
+      await tester.tap(wordFinder.first);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text('单卡复习'), findsNothing);
+      expect(
+        store.telemetryEvents.where((e) => e.type == 'tts_play').length,
+        greaterThan(beforeTts),
+      );
+    }
+
+    // Two-layer mask pill cycles: 遮罩 -> 全遮 -> 显助记 -> 遮罩
+    expect(find.text('遮罩'), findsOneWidget);
+    await tester.tap(find.text('遮罩'));
+    await tester.pump();
+    expect(find.text('全遮'), findsOneWidget);
+
+    if (wordFinder.evaluate().isNotEmpty) {
+      // Tap 1 in 全遮 -> peels layer 1 (mnemonic first, meaning still masked)
+      await tester.tap(wordFinder.first);
+      await tester.pump();
+      // Tap 2 in 全遮 -> peels layer 2 (translation)
+      await tester.tap(wordFinder.first);
+      await tester.pump();
+    }
+
+    await tester.tap(find.text('全遮'));
+    await tester.pump();
+    expect(find.text('显助记'), findsOneWidget);
+
+    await tester.tap(find.text('显助记'));
+    await tester.pump();
+    expect(find.text('遮罩'), findsOneWidget);
+
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('KaoyanVocabApp renders and Inspector dock toggles without errors',
