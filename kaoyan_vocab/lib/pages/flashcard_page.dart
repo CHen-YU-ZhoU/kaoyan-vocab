@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
 
 import '../models/vocab_models.dart';
@@ -90,11 +91,13 @@ class _FlashcardPageState extends State<FlashcardPage>
   bool _cardFlipped = false;
   int _cardFlipCount = 0;
   int _cardTtsCount = 0;
+  bool _forgotHintShown = false;
   final Set<String> _seenWordKeysInSession = {};
 
   Offset _dragOffset = Offset.zero;
   Offset _swipeStartOffset = Offset.zero;
   Offset _swipeTargetOffset = Offset.zero;
+  bool _isSpringSnapBack = false;
   bool _isAnimatingOut = false;
   bool _isDialogOpen = false;
   bool _completed = false;
@@ -104,6 +107,11 @@ class _FlashcardPageState extends State<FlashcardPage>
   VocabEntry? get _currentEntry =>
       (_currentIndex >= 0 && _currentIndex < _queue.length)
           ? _queue[_currentIndex]
+          : null;
+
+  VocabEntry? get _nextEntry =>
+      (_currentIndex + 1 >= 0 && _currentIndex + 1 < _queue.length)
+          ? _queue[_currentIndex + 1]
           : null;
 
   @override
@@ -118,15 +126,21 @@ class _FlashcardPageState extends State<FlashcardPage>
 
     _flipController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 320),
+      duration: const Duration(milliseconds: 380),
     );
-    _swipeController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 230),
-    )..addListener(() {
+    _swipeController = AnimationController.unbounded(vsync: this, value: 0.0)
+      ..addListener(() {
         setState(() {
-          final t = Curves.easeOutCubic.transform(_swipeController.value);
-          _dragOffset = Offset.lerp(_swipeStartOffset, _swipeTargetOffset, t)!;
+          final raw = _swipeController.value;
+          if (_isSpringSnapBack) {
+            _dragOffset = Offset.lerp(_swipeStartOffset, _swipeTargetOffset, raw)!;
+          } else {
+            final t = const Cubic(0.18, 0.88, 0.24, 1.0)
+                .transform(raw.clamp(0.0, 1.0));
+            final base = Offset.lerp(_swipeStartOffset, _swipeTargetOffset, t)!;
+            // Subtle parabolic gravity drop as the card flies out of frame
+            _dragOffset = Offset(base.dx, base.dy + 26.0 * t * t);
+          }
         });
       });
 
@@ -175,6 +189,44 @@ class _FlashcardPageState extends State<FlashcardPage>
     _cardFlipped = false;
     _cardFlipCount = 0;
     _cardTtsCount = 0;
+    _forgotHintShown = false;
+  }
+
+  bool _hasMnemonicHint(VocabEntry entry, WordProgress progress) =>
+      entry.hasMnemonic || progress.note.isNotEmpty;
+
+  void _handleForgotButtonTap() {
+    if (_isAnimatingOut || _completed) return;
+    final entry = _currentEntry;
+    if (entry == null) return;
+    final progress = widget.store.progressFor(entry.wordKey);
+
+    if (!_forgotHintShown && _hasMnemonicHint(entry, progress)) {
+      HapticFeedback.selectionClick();
+      setState(() => _forgotHintShown = true);
+      widget.store.logInteraction(
+        type: 'mnemonic_hint',
+        source: StudyTimeSource.flashcard.wireName,
+        sessionId: _sessionId,
+        scopeKey: widget.sequentialScopeKey,
+        entry: entry,
+        meta: {'flipped': _isFlipped},
+      );
+      if (_isFlipped &&
+          entry.hasMnemonic &&
+          _backScrollController.hasClients) {
+        unawaited(
+          _backScrollController.animateTo(
+            _backScrollController.position.maxScrollExtent,
+            duration: const Duration(milliseconds: 300),
+            curve: const Cubic(0.22, 1.0, 0.36, 1.0),
+          ),
+        );
+      }
+      return;
+    }
+
+    unawaited(_commitDecision(forgot: true, inputMethod: 'button'));
   }
 
   @override
@@ -360,7 +412,13 @@ class _FlashcardPageState extends State<FlashcardPage>
 
     _swipeStartOffset = _dragOffset;
     _swipeTargetOffset = Offset(direction * math.max(screenWidth * 0.85, 360), 18);
-    await _swipeController.forward(from: 0.0);
+    _isSpringSnapBack = false;
+    _swipeController.value = 0.0;
+    await _swipeController.animateTo(
+      1.0,
+      duration: const Duration(milliseconds: 260),
+      curve: Curves.linear,
+    );
 
     if (!mounted) return;
 
@@ -665,7 +723,19 @@ class _FlashcardPageState extends State<FlashcardPage>
     }
     _swipeStartOffset = _dragOffset;
     _swipeTargetOffset = Offset.zero;
-    _swipeController.forward(from: 0.0);
+    _isSpringSnapBack = true;
+    _swipeController.value = 0.0;
+    final snapSpring = SpringSimulation(
+      SpringDescription.withDampingRatio(
+        mass: 1.0,
+        stiffness: 420,
+        ratio: 0.68,
+      ),
+      0.0,
+      1.0,
+      0.0,
+    );
+    _swipeController.animateWith(snapSpring);
   }
 
   @override
@@ -864,11 +934,15 @@ class _FlashcardPageState extends State<FlashcardPage>
   Widget _buildInteractiveCard(BuildContext context) {
     final entry = _currentEntry;
     if (entry == null) return const SizedBox.shrink();
+    final nextEntry = _nextEntry;
     final progress = widget.store.progressFor(entry.wordKey);
     final scheme = Theme.of(context).colorScheme;
 
     final swipeRatio = (_dragOffset.dx / 120.0).clamp(-1.0, 1.0);
-    final rotationZ = swipeRatio * 0.085;
+    final dragProgress = (_dragOffset.dx.abs() / 160.0).clamp(0.0, 1.0);
+    final rotationZ = swipeRatio * 0.095;
+    final swipeAccent = swipeRatio < 0 ? scheme.error : scheme.tertiary;
+    final dragGlowAlpha = (dragProgress * 0.24).clamp(0.0, 0.24);
 
     return UiInspectTag(
       page: '抽卡页',
@@ -876,108 +950,278 @@ class _FlashcardPageState extends State<FlashcardPage>
       symbol: '_buildInteractiveCard',
       file: 'lib/pages/flashcard_page.dart',
       line: 733,
-      child: GestureDetector(
-        onTap: _toggleFlip,
-      onHorizontalDragUpdate: _onDragUpdate,
-      onHorizontalDragEnd: _onDragEnd,
-      child: Transform.translate(
-        offset: _dragOffset,
-        child: Transform.rotate(
-          angle: rotationZ,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              AnimatedBuilder(
-                animation: _flipController,
-                builder: (context, _) {
-                  final angle = _flipController.value * math.pi;
-                  final showBack = angle > math.pi / 2;
-                  return Transform(
-                    alignment: Alignment.center,
-                    transform: Matrix4.identity()
-                      ..setEntry(3, 2, 0.0011)
-                      ..rotateY(angle),
-                    child: showBack
-                        ? Transform(
-                            alignment: Alignment.center,
-                            transform: Matrix4.rotationY(math.pi),
-                            child: _buildBackFace(context, entry, progress),
-                          )
-                        : _buildFrontFace(context, entry, progress),
-                  );
-                },
-              ),
-              if (swipeRatio < -0.15)
-                Positioned(
-                  top: 26,
-                  right: 24,
-                  child: IgnorePointer(
-                    child: Opacity(
-                      opacity: ((-swipeRatio - 0.15) / 0.85).clamp(0.0, 1.0),
-                      child: Transform.rotate(
-                        angle: 0.14,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 8,
-                          ),
-                          decoration: BoxDecoration(
-                            color: scheme.errorContainer,
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(color: scheme.error, width: 2),
-                          ),
-                          child: Text(
-                            '不会 +1',
-                            style: Theme.of(context).textTheme.titleMedium
-                                ?.copyWith(
-                                  color: scheme.error,
-                                  fontWeight: FontWeight.w800,
-                                ),
-                          ),
-                        ),
-                      ),
-                    ),
+      child: Stack(
+        fit: StackFit.expand,
+        clipBehavior: Clip.none,
+        children: [
+          if (nextEntry != null)
+            IgnorePointer(
+              child: Transform.translate(
+                offset: Offset(0, 14.0 * (1.0 - dragProgress)),
+                child: Transform.scale(
+                  scale: 0.94 + 0.06 * dragProgress,
+                  child: Opacity(
+                    opacity: (0.56 + 0.44 * dragProgress).clamp(0.0, 1.0),
+                    child: _buildUpcomingCardPreview(context, nextEntry),
                   ),
                 ),
-              if (swipeRatio > 0.15)
-                Positioned(
-                  top: 26,
-                  left: 24,
-                  child: IgnorePointer(
-                    child: Opacity(
-                      opacity: ((swipeRatio - 0.15) / 0.85).clamp(0.0, 1.0),
-                      child: Transform.rotate(
-                        angle: -0.14,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 8,
-                          ),
-                          decoration: BoxDecoration(
-                            color: scheme.tertiaryContainer,
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(
-                              color: scheme.tertiary,
-                              width: 2,
+              ),
+            ),
+          GestureDetector(
+            onTap: _toggleFlip,
+            onHorizontalDragUpdate: _onDragUpdate,
+            onHorizontalDragEnd: _onDragEnd,
+            child: Transform.translate(
+              offset: _dragOffset,
+              child: Transform.rotate(
+                angle: rotationZ,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    AnimatedBuilder(
+                      animation: _flipController,
+                      builder: (context, _) {
+                        final eased = const Cubic(0.22, 1.0, 0.36, 1.0)
+                            .transform(_flipController.value);
+                        final angle = eased * math.pi;
+                        final showBack = angle > math.pi / 2;
+                        // Subtle mid-turn perspective scale dip so 3D flip feels thick & tactile
+                        final depthScale = 1.0 - 0.045 * math.sin(angle);
+                        final sheenIntensity =
+                            (math.sin(angle) * 0.14).clamp(0.0, 0.14);
+
+                        final face = showBack
+                            ? Transform(
+                                alignment: Alignment.center,
+                                transform: Matrix4.rotationY(math.pi),
+                                child: _buildBackFace(context, entry, progress),
+                              )
+                            : _buildFrontFace(context, entry, progress);
+
+                        return Transform.scale(
+                          scale: depthScale,
+                          child: Transform(
+                            alignment: Alignment.center,
+                            transform: Matrix4.identity()
+                              ..setEntry(3, 2, 0.0012)
+                              ..rotateY(angle),
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(
+                                  ExpressiveRadii.xl,
+                                ),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: (dragProgress > 0.04
+                                            ? swipeAccent
+                                            : scheme.shadow)
+                                        .withValues(
+                                      alpha: dragProgress > 0.04
+                                          ? dragGlowAlpha
+                                          : 0.08,
+                                    ),
+                                    blurRadius: 18 + 16 * dragProgress,
+                                    spreadRadius: dragProgress * 2,
+                                    offset: Offset(
+                                      0,
+                                      6 + 6 * dragProgress,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(
+                                  ExpressiveRadii.xl,
+                                ),
+                                child: Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    face,
+                                    if (sheenIntensity > 0.005)
+                                      IgnorePointer(
+                                        child: DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            gradient: LinearGradient(
+                                              begin: Alignment(
+                                                -1.4 + eased * 2.8,
+                                                -0.4,
+                                              ),
+                                              end: Alignment(
+                                                -0.4 + eased * 2.8,
+                                                0.4,
+                                              ),
+                                              colors: [
+                                                Colors.white.withValues(
+                                                  alpha: 0.0,
+                                                ),
+                                                Colors.white.withValues(
+                                                  alpha: sheenIntensity,
+                                                ),
+                                                Colors.white.withValues(
+                                                  alpha: 0.0,
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    if (dragProgress > 0.04)
+                                      IgnorePointer(
+                                        child: DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            borderRadius: BorderRadius.circular(
+                                              ExpressiveRadii.xl,
+                                            ),
+                                            border: Border.all(
+                                              color: swipeAccent.withValues(
+                                                alpha: dragProgress * 0.55,
+                                              ),
+                                              width: 2.0,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
                             ),
                           ),
-                          child: Text(
-                            '认识',
-                            style: Theme.of(context).textTheme.titleMedium
-                                ?.copyWith(
-                                  color: scheme.tertiary,
-                                  fontWeight: FontWeight.w800,
+                        );
+                      },
+                    ),
+                    if (swipeRatio < -0.15)
+                      Positioned(
+                        top: 26,
+                        right: 24,
+                        child: IgnorePointer(
+                          child: Opacity(
+                            opacity:
+                                ((-swipeRatio - 0.15) / 0.85).clamp(0.0, 1.0),
+                            child: Transform.rotate(
+                              angle: 0.14,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 8,
                                 ),
+                                decoration: BoxDecoration(
+                                  color: scheme.errorContainer,
+                                  borderRadius: BorderRadius.circular(14),
+                                  border: Border.all(
+                                    color: scheme.error,
+                                    width: 2,
+                                  ),
+                                ),
+                                child: Text(
+                                  '不会 +1',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .titleMedium
+                                      ?.copyWith(
+                                        color: scheme.error,
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                ),
+                              ),
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                  ),
+                    if (swipeRatio > 0.15)
+                      Positioned(
+                        top: 26,
+                        left: 24,
+                        child: IgnorePointer(
+                          child: Opacity(
+                            opacity:
+                                ((swipeRatio - 0.15) / 0.85).clamp(0.0, 1.0),
+                            child: Transform.rotate(
+                              angle: -0.14,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 8,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: scheme.tertiaryContainer,
+                                  borderRadius: BorderRadius.circular(14),
+                                  border: Border.all(
+                                    color: scheme.tertiary,
+                                    width: 2,
+                                  ),
+                                ),
+                                child: Text(
+                                  '认识',
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .titleMedium
+                                      ?.copyWith(
+                                        color: scheme.tertiary,
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
-              ],
+              ),
             ),
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildUpcomingCardPreview(BuildContext context, VocabEntry entry) {
+    final scheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    return Container(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(ExpressiveRadii.xl),
+        border: Border.all(
+          color: scheme.outlineVariant.withValues(alpha: 0.25),
         ),
+      ),
+      padding: const EdgeInsets.fromLTRB(22, 18, 22, 22),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              TonalPillBadge(
+                label: entry.shortLocation,
+                backgroundColor: scheme.secondaryContainer,
+                foregroundColor: scheme.onSecondaryContainer,
+              ),
+              const Spacer(),
+            ],
+          ),
+          Expanded(
+            child: Center(
+              child: _reverseMode
+                  ? Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      child: MeaningFormattedText(
+                        meaning: entry.meaning,
+                        fontSize: 20,
+                        centered: true,
+                      ),
+                    )
+                  : Text(
+                      entry.word,
+                      textAlign: TextAlign.center,
+                      style: textTheme.displaySmall?.copyWith(
+                        color: scheme.onSurface.withValues(alpha: 0.72),
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.4,
+                      ),
+                    ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1068,8 +1312,11 @@ class _FlashcardPageState extends State<FlashcardPage>
           Expanded(
             child: Center(
               child: SingleChildScrollView(
-                child: _reverseMode
-                    ? Padding(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (_reverseMode)
+                      Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 8),
                         child: MeaningFormattedText(
                           meaning: entry.meaning,
@@ -1077,30 +1324,83 @@ class _FlashcardPageState extends State<FlashcardPage>
                           centered: true,
                         ),
                       )
-                    : Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            entry.word,
-                            textAlign: TextAlign.center,
-                            style: textTheme.displaySmall?.copyWith(
-                              color: scheme.onSurface,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: -0.4,
-                            ),
-                          ),
-                          const SizedBox(height: 18),
-                          FilledButton.tonalIcon(
-                            onPressed: _speakCurrent,
-                            icon: const Icon(Icons.volume_up_rounded),
-                            label: Text(
-                              widget.store.settings.accent == 'en-GB'
-                                  ? '英式朗读'
-                                  : '美式朗读',
-                            ),
-                          ),
-                        ],
+                    else ...[
+                      Text(
+                        entry.word,
+                        textAlign: TextAlign.center,
+                        style: textTheme.displaySmall?.copyWith(
+                          color: scheme.onSurface,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: -0.4,
+                        ),
                       ),
+                      const SizedBox(height: 18),
+                      FilledButton.tonalIcon(
+                        onPressed: _speakCurrent,
+                        icon: const Icon(Icons.volume_up_rounded),
+                        label: Text(
+                          widget.store.settings.accent == 'en-GB'
+                              ? '英式朗读'
+                              : '美式朗读',
+                        ),
+                      ),
+                    ],
+                    if (_hasMnemonicHint(entry, progress))
+                      ExpressiveAccordionReveal(
+                        expanded: _forgotHintShown,
+                        child: Container(
+                          width: double.infinity,
+                          margin: const EdgeInsets.only(top: 18),
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            color: scheme.primaryContainer
+                                .withValues(alpha: 0.34),
+                            borderRadius: BorderRadius.circular(
+                              ExpressiveRadii.lg,
+                            ),
+                            border: Border.all(
+                              color: scheme.primary.withValues(alpha: 0.22),
+                            ),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Row(
+                                children: [
+                                  Icon(
+                                    Icons.account_tree_rounded,
+                                    size: 15,
+                                    color: scheme.primary,
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    entry.hasMnemonic
+                                        ? '词根 / 助记提示'
+                                        : '个人笔记提示',
+                                    style: textTheme.labelMedium?.copyWith(
+                                      color: scheme.primary,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                entry.hasMnemonic
+                                    ? entry.mnemonic
+                                    : progress.note,
+                                style: textTheme.bodyMedium?.copyWith(
+                                  color: scheme.onSurface,
+                                  height: 1.5,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -1504,8 +1804,12 @@ class _FlashcardPageState extends State<FlashcardPage>
                     flex: 5,
                     child: FilledButton.icon(
                       style: FilledButton.styleFrom(
-                        backgroundColor: scheme.errorContainer,
-                        foregroundColor: scheme.onErrorContainer,
+                        backgroundColor: _forgotHintShown
+                            ? scheme.error
+                            : scheme.errorContainer,
+                        foregroundColor: _forgotHintShown
+                            ? scheme.onError
+                            : scheme.onErrorContainer,
                         padding: const EdgeInsets.symmetric(vertical: 16),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(
@@ -1513,14 +1817,17 @@ class _FlashcardPageState extends State<FlashcardPage>
                           ),
                         ),
                       ),
-                      onPressed: () =>
-                          unawaited(_commitDecision(forgot: true)),
+                      onPressed: _handleForgotButtonTap,
                       icon: const Icon(Icons.close_rounded),
-                      label: const Text(
-                        '不会',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
+                      label: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 180),
+                        child: Text(
+                          _forgotHintShown ? '仍不会' : '不会',
+                          key: ValueKey(_forgotHintShown),
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
                       ),
                     ),

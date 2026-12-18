@@ -5,7 +5,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:kaoyan_vocab/main.dart';
 import 'package:kaoyan_vocab/models/vocab_models.dart';
+import 'package:kaoyan_vocab/pages/flashcard_page.dart';
 import 'package:kaoyan_vocab/services/sync_service.dart';
+import 'package:kaoyan_vocab/services/tts_service.dart';
 import 'package:kaoyan_vocab/services/vocab_store.dart';
 import 'package:kaoyan_vocab/widgets/expressive_components.dart';
 import 'package:kaoyan_vocab/widgets/ui_inspector.dart';
@@ -395,6 +397,74 @@ void main() {
     await tester.tap(find.text('显助记'));
     await tester.pump();
     expect(find.text('遮罩'), findsOneWidget);
+
+    // 5. Open filter deck on wide screen and verify U1 pill stays sleek (<= 40px tall)
+    await tester.tap(find.byIcon(Icons.filter_list_rounded));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    final u1Size = tester.getSize(find.text('U1'));
+    expect(u1Size.height, lessThan(40));
+
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Flashcard forgot button shows mnemonic hint first, second tap marks forgot',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final store = VocabStore();
+    await tester.runAsync(() => store.initialize());
+    final tts = TtsService();
+
+    const entries = [
+      VocabEntry(
+        id: 't1',
+        wordKey: 'ambition',
+        word: 'ambition',
+        meaning: 'n. 雄心，抱负',
+        unit: 1,
+        lesson: 1,
+        order: 1,
+        mnemonic: 'amb(四处) + it(走) + ion -> 四处奔走追求 -> 雄心',
+      ),
+      VocabEntry(
+        id: 't2',
+        wordKey: 'scarce',
+        word: 'scarce',
+        meaning: 'adj. 稀缺的',
+        unit: 1,
+        lesson: 1,
+        order: 2,
+      ),
+    ];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: FlashcardPage(
+          store: store,
+          tts: tts,
+          title: 'Test Deck',
+          entries: entries,
+          requeueEnabled: false,
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // 1st click on 不会 button -> reveals mnemonic hint, does NOT mark forgot yet
+    expect(find.text('不会'), findsOneWidget);
+    await tester.tap(find.text('不会'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('词根 / 助记提示'), findsOneWidget);
+    expect(find.text('仍不会'), findsOneWidget);
+    expect(store.progressFor('ambition').forgetCount, 0);
+
+    // 2nd click on 仍不会 button -> commits forgot and advances to next card
+    await tester.tap(find.text('仍不会'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(store.progressFor('ambition').forgetCount, 1);
+    expect(find.text('scarce'), findsOneWidget);
 
     expect(tester.takeException(), isNull);
   });

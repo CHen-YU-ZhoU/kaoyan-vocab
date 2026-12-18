@@ -656,11 +656,26 @@ class _CoursesPageState extends State<CoursesPage> {
       symbol: '_buildUnitCard',
       file: 'lib/pages/courses_page.dart',
       line: 593,
-      child: Material(
-        color: scheme.surfaceContainerLow,
-        shape: cardShape,
-        clipBehavior: Clip.antiAlias,
-        child: Column(
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 260),
+        curve: const Cubic(0.18, 0.88, 0.24, 1.0),
+        decoration: BoxDecoration(
+          color: expanded
+              ? scheme.surfaceContainer
+              : scheme.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(ExpressiveRadii.lg),
+          border: Border.all(
+            color: expanded
+                ? scheme.primary.withValues(alpha: 0.16)
+                : Colors.transparent,
+            width: 1,
+          ),
+        ),
+        child: Material(
+          color: Colors.transparent,
+          shape: cardShape,
+          clipBehavior: Clip.antiAlias,
+          child: Column(
         children: [
           InkWell(
             customBorder: headerShape,
@@ -840,7 +855,8 @@ class _CoursesPageState extends State<CoursesPage> {
                         },
                         icon: AnimatedRotation(
                           turns: expanded ? 0.5 : 0.0,
-                          duration: const Duration(milliseconds: 200),
+                          duration: const Duration(milliseconds: 280),
+                          curve: const Cubic(0.22, 1.0, 0.36, 1.0),
                           child: const Icon(Icons.expand_more_rounded),
                         ),
                       ),
@@ -857,9 +873,9 @@ class _CoursesPageState extends State<CoursesPage> {
               ),
             ),
           ),
-          AnimatedCrossFade(
-            firstChild: const SizedBox.shrink(),
-            secondChild: Padding(
+          ExpressiveAccordionReveal(
+            expanded: expanded,
+            child: Padding(
               padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
               child: LayoutBuilder(
                 builder: (context, constraints) {
@@ -888,11 +904,9 @@ class _CoursesPageState extends State<CoursesPage> {
                 },
               ),
             ),
-            crossFadeState:
-                expanded ? CrossFadeState.showSecond : CrossFadeState.showFirst,
-            duration: const Duration(milliseconds: 220),
           ),
         ],
+      ),
       ),
       ),
     );

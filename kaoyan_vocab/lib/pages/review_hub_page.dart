@@ -1041,9 +1041,9 @@ class _ReviewHubPageState extends State<ReviewHubPage>
                               const SizedBox(height: 10),
                               _buildBrowseScopeBar(context, ds, entries),
                             ],
-                            AnimatedCrossFade(
-                              firstChild: const SizedBox.shrink(),
-                              secondChild: Padding(
+                            ExpressiveAccordionReveal(
+                              expanded: _filtersExpanded,
+                              child: Padding(
                                 padding: const EdgeInsets.only(top: 10),
                                 child: _buildFilterDeck(
                                   context,
@@ -1051,10 +1051,6 @@ class _ReviewHubPageState extends State<ReviewHubPage>
                                   availableLessons,
                                 ),
                               ),
-                              crossFadeState: _filtersExpanded
-                                  ? CrossFadeState.showSecond
-                                  : CrossFadeState.showFirst,
-                              duration: const Duration(milliseconds: 220),
                             ),
                             if (!_showAllCourseBrowser) ...[
                               const SizedBox(height: 10),
@@ -1471,110 +1467,146 @@ class _ReviewHubPageState extends State<ReviewHubPage>
             ],
           ),
           const SizedBox(height: 6),
-          // 5 x 2 uniform grid on mobile so U1..U10 never looks ragged!
-          GridView.count(
-            crossAxisCount: 5,
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            mainAxisSpacing: 6,
-            crossAxisSpacing: 6,
-            childAspectRatio: 2.0,
-            children: [
-              for (final unit in ds.units)
-                _CompactTogglePill(
-                  label: 'U${unit.unit}',
-                  selected: _selectedUnits.contains(unit.unit),
-                  onTap: () {
-                    HapticFeedback.selectionClick();
-                    setState(() {
-                      if (!_selectedUnits.add(unit.unit)) {
-                        _selectedUnits.remove(unit.unit);
-                        for (final l in unit.lessons) {
-                          _selectedLessons.remove(l.lesson);
-                        }
-                      }
-                    });
-                  },
-                ),
-            ],
-          ),
-          if (availableLessons.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            GridView.count(
-              crossAxisCount: 4,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              mainAxisSpacing: 6,
-              crossAxisSpacing: 6,
-              childAspectRatio: 2.3,
-              children: [
-                for (final lesson in availableLessons)
-                  _CompactTogglePill(
-                    label: 'L${lesson.lesson}',
-                    selected: _selectedLessons.contains(lesson.lesson),
-                    onTap: () {
-                      HapticFeedback.selectionClick();
-                      setState(() {
-                        if (!_selectedLessons.add(lesson.lesson)) {
-                          _selectedLessons.remove(lesson.lesson);
-                        }
-                      });
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final maxW = constraints.maxWidth;
+              final unitCols = maxW >= 680 ? 10 : 5;
+              final lessonCols = maxW >= 720 ? 8 : (maxW >= 480 ? 6 : 4);
+              final wideControls = maxW >= 680;
+
+              final flagsRow = Row(
+                children: [
+                  Expanded(
+                    child: _CompactTogglePill(
+                      label: '仅收藏',
+                      selected: _onlyStarred,
+                      onTap: () => setState(() => _onlyStarred = !_onlyStarred),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: _CompactTogglePill(
+                      label: '隐藏攻克',
+                      selected: _hideMastered,
+                      onTap: () =>
+                          setState(() => _hideMastered = !_hideMastered),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: _CompactTogglePill(
+                      label: '有笔记',
+                      selected: _onlyWithNote,
+                      onTap: () =>
+                          setState(() => _onlyWithNote = !_onlyWithNote),
+                    ),
+                  ),
+                ],
+              );
+
+              final sortGroup = ExpressiveConnectedGroup<_HubSort>(
+                compact: true,
+                height: 34,
+                items: const [
+                  ExpressiveSegmentItem(
+                    value: _HubSort.mostForgotten,
+                    label: '错次↓',
+                  ),
+                  ExpressiveSegmentItem(
+                    value: _HubSort.recentForgot,
+                    label: '最近↓',
+                  ),
+                  ExpressiveSegmentItem(
+                    value: _HubSort.courseOrder,
+                    label: '课序',
+                  ),
+                  ExpressiveSegmentItem(
+                    value: _HubSort.alphabetical,
+                    label: 'A-Z',
+                  ),
+                ],
+                selectedValue: _sort,
+                onChanged: (s) => setState(() => _sort = s),
+              );
+
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  GridView.builder(
+                    itemCount: ds.units.length,
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: unitCols,
+                      mainAxisSpacing: 6,
+                      crossAxisSpacing: 6,
+                      mainAxisExtent: 34,
+                    ),
+                    itemBuilder: (context, idx) {
+                      final unit = ds.units[idx];
+                      return _CompactTogglePill(
+                        label: 'U${unit.unit}',
+                        selected: _selectedUnits.contains(unit.unit),
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          setState(() {
+                            if (!_selectedUnits.add(unit.unit)) {
+                              _selectedUnits.remove(unit.unit);
+                              for (final l in unit.lessons) {
+                                _selectedLessons.remove(l.lesson);
+                              }
+                            }
+                          });
+                        },
+                      );
                     },
                   ),
-              ],
-            ),
-          ],
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: _CompactTogglePill(
-                  label: '仅收藏',
-                  selected: _onlyStarred,
-                  onTap: () => setState(() => _onlyStarred = !_onlyStarred),
-                ),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: _CompactTogglePill(
-                  label: '隐藏攻克',
-                  selected: _hideMastered,
-                  onTap: () => setState(() => _hideMastered = !_hideMastered),
-                ),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: _CompactTogglePill(
-                  label: '有笔记',
-                  selected: _onlyWithNote,
-                  onTap: () => setState(() => _onlyWithNote = !_onlyWithNote),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          ExpressiveConnectedGroup<_HubSort>(
-            compact: true,
-            items: const [
-              ExpressiveSegmentItem(
-                value: _HubSort.mostForgotten,
-                label: '错次↓',
-              ),
-              ExpressiveSegmentItem(
-                value: _HubSort.recentForgot,
-                label: '最近↓',
-              ),
-              ExpressiveSegmentItem(
-                value: _HubSort.courseOrder,
-                label: '课序',
-              ),
-              ExpressiveSegmentItem(
-                value: _HubSort.alphabetical,
-                label: 'A-Z',
-              ),
-            ],
-            selectedValue: _sort,
-            onChanged: (s) => setState(() => _sort = s),
+                  if (availableLessons.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    GridView.builder(
+                      itemCount: availableLessons.length,
+                      shrinkWrap: true,
+                      physics: const NeverScrollableScrollPhysics(),
+                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: lessonCols,
+                        mainAxisSpacing: 6,
+                        crossAxisSpacing: 6,
+                        mainAxisExtent: 32,
+                      ),
+                      itemBuilder: (context, idx) {
+                        final lesson = availableLessons[idx];
+                        return _CompactTogglePill(
+                          label: 'L${lesson.lesson}',
+                          selected: _selectedLessons.contains(lesson.lesson),
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            setState(() {
+                              if (!_selectedLessons.add(lesson.lesson)) {
+                                _selectedLessons.remove(lesson.lesson);
+                              }
+                            });
+                          },
+                        );
+                      },
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  if (wideControls)
+                    Row(
+                      children: [
+                        Expanded(flex: 3, child: flagsRow),
+                        const SizedBox(width: 12),
+                        Expanded(flex: 4, child: sortGroup),
+                      ],
+                    )
+                  else ...[
+                    flagsRow,
+                    const SizedBox(height: 10),
+                    sortGroup,
+                  ],
+                ],
+              );
+            },
           ),
         ],
       ),
@@ -1986,7 +2018,8 @@ class _ReviewHubPageState extends State<ReviewHubPage>
                         },
                         icon: AnimatedRotation(
                           turns: expanded ? 0.5 : 0.0,
-                          duration: const Duration(milliseconds: 200),
+                          duration: const Duration(milliseconds: 280),
+                          curve: const Cubic(0.22, 1.0, 0.36, 1.0),
                           child: const Icon(Icons.expand_more_rounded),
                         ),
                       ),
@@ -2003,9 +2036,9 @@ class _ReviewHubPageState extends State<ReviewHubPage>
               ),
             ),
           ),
-          AnimatedCrossFade(
-            firstChild: const SizedBox.shrink(),
-            secondChild: Padding(
+          ExpressiveAccordionReveal(
+            expanded: expanded,
+            child: Padding(
               padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
               child: LayoutBuilder(
                 builder: (context, constraints) {
@@ -2034,9 +2067,6 @@ class _ReviewHubPageState extends State<ReviewHubPage>
                 },
               ),
             ),
-            crossFadeState:
-                expanded ? CrossFadeState.showSecond : CrossFadeState.showFirst,
-            duration: const Duration(milliseconds: 220),
           ),
         ],
       ),

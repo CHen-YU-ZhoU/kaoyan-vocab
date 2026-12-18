@@ -538,6 +538,108 @@ class ExpressiveSwitchRow extends StatelessWidget {
   }
 }
 
+/// Expressive M3 accordion expand/collapse container with staggered fade + vertical settle.
+class ExpressiveAccordionReveal extends StatefulWidget {
+  const ExpressiveAccordionReveal({
+    super.key,
+    required this.expanded,
+    required this.child,
+    this.expandDuration = const Duration(milliseconds: 320),
+    this.collapseDuration = const Duration(milliseconds: 200),
+  });
+
+  final bool expanded;
+  final Widget child;
+  final Duration expandDuration;
+  final Duration collapseDuration;
+
+  @override
+  State<ExpressiveAccordionReveal> createState() =>
+      _ExpressiveAccordionRevealState();
+}
+
+class _ExpressiveAccordionRevealState extends State<ExpressiveAccordionReveal>
+    with SingleTickerProviderStateMixin {
+  static const Curve _expandCurve = Cubic(0.18, 0.88, 0.24, 1.0);
+  static const Curve _collapseCurve = Curves.easeInCubic;
+
+  late final AnimationController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: widget.expandDuration,
+      reverseDuration: widget.collapseDuration,
+      value: widget.expanded ? 1.0 : 0.0,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant ExpressiveAccordionReveal oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.expandDuration != widget.expandDuration) {
+      _ctrl.duration = widget.expandDuration;
+    }
+    if (oldWidget.collapseDuration != widget.collapseDuration) {
+      _ctrl.reverseDuration = widget.collapseDuration;
+    }
+    if (oldWidget.expanded != widget.expanded) {
+      if (widget.expanded) {
+        _ctrl.forward();
+      } else {
+        _ctrl.reverse();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _ctrl,
+      builder: (context, child) {
+        if (_ctrl.value <= 0.001 && !widget.expanded) {
+          return const SizedBox.shrink();
+        }
+        final isClosing = _ctrl.status == AnimationStatus.reverse;
+        final t = _ctrl.value;
+        final sizeT = (isClosing
+                ? _collapseCurve.transform(t)
+                : _expandCurve.transform(t))
+            .clamp(0.0, 1.0);
+        // Staggered content opacity: fades in after height opens, fades out before closing finishes.
+        final fadeT = isClosing
+            ? ((t - 0.15) / 0.85).clamp(0.0, 1.0)
+            : ((t - 0.12) / 0.78).clamp(0.0, 1.0);
+        final smoothFade = Curves.easeOutCubic.transform(fadeT);
+        final slideY = (1.0 - smoothFade) * -8.0;
+
+        return ClipRect(
+          child: Align(
+            alignment: Alignment.topCenter,
+            heightFactor: sizeT,
+            child: Opacity(
+              opacity: smoothFade,
+              child: Transform.translate(
+                offset: Offset(0, slideY),
+                child: child,
+              ),
+            ),
+          ),
+        );
+      },
+      child: widget.child,
+    );
+  }
+}
+
 /// 1:1 port of ZeroInterruptClicker's ExpressiveSlider (ExpressiveComponents.kt):
 /// - 14dp tall split capsule track with 8dp gap on both sides of the thumb.
 /// - Trailing 2.2dp M3 stop dot inside the right inactive end cap.
@@ -2143,13 +2245,14 @@ class _ClassicM3NavBarItem extends StatefulWidget {
 
 class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
     with TickerProviderStateMixin {
-  static const Curve _pillExpandCurve = Cubic(0.18, 0.88, 0.24, 1.0);
+  static const Curve _pillExpandCurve = Cubic(0.05, 0.70, 0.10, 1.0);
   static const Curve _pillCollapseCurve = Curves.easeInCubic;
 
   late final AnimationController _pillCtrl;
   late final AnimationController _rippleCtrl;
   late final AnimationController _pressCtrl;
   late final AnimationController _bounceCtrl;
+  Offset _tapOrigin = const Offset(28, 15);
   int _bounceGen = 0;
 
   @override
@@ -2157,13 +2260,13 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
     super.initState();
     _pillCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 420),
-      reverseDuration: const Duration(milliseconds: 150),
+      duration: const Duration(milliseconds: 250),
+      reverseDuration: const Duration(milliseconds: 110),
       value: widget.selected ? 1.0 : 0.0,
     );
     _rippleCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 420),
+      duration: const Duration(milliseconds: 300),
       value: 1.0,
     );
     _pressCtrl = AnimationController.unbounded(vsync: this, value: 1.0);
@@ -2174,12 +2277,12 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
     final gen = ++_bounceGen;
     _bounceCtrl.value = 0.92;
     await _bounceCtrl.animateTo(
-      1.06,
-      duration: const Duration(milliseconds: 100),
+      1.05,
+      duration: const Duration(milliseconds: 85),
       curve: Curves.fastOutSlowIn,
     );
     if (!mounted || gen != _bounceGen) return;
-    _runSpring(_bounceCtrl, 1.0, dampingRatio: 0.56, stiffness: 460);
+    _runSpring(_bounceCtrl, 1.0, dampingRatio: 0.62, stiffness: 520);
   }
 
   @override
@@ -2243,7 +2346,24 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
         cursor: SystemMouseCursors.click,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTapDown: (_) => _setPressed(true),
+          onTapDown: (details) {
+            final box = context.findRenderObject() as RenderBox?;
+            if (box != null && box.hasSize) {
+              // Map tap position into the 56x30 indicator local coordinate space
+              final pillLeft = (box.size.width - 56.0) / 2;
+              final pillTop = (box.size.height - 47.0) / 2;
+              _tapOrigin = Offset(
+                (details.localPosition.dx - pillLeft).clamp(10.0, 46.0),
+                (details.localPosition.dy - pillTop).clamp(6.0, 24.0),
+              );
+            } else {
+              _tapOrigin = const Offset(28, 15);
+            }
+            _setPressed(true);
+            if (!widget.selected) {
+              _rippleCtrl.forward(from: 0.0);
+            }
+          },
           onTapUp: (_) => _setPressed(false),
           onTapCancel: () => _setPressed(false),
           onTap: widget.onTap,
@@ -2263,88 +2383,40 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
                         _pillCtrl.status == AnimationStatus.reverse;
                     final curve =
                         isCollapsing ? _pillCollapseCurve : _pillExpandCurve;
-                    final p = curve.transform(_pillCtrl.value);
-                    final pillW = 56.0 * (0.20 + 0.80 * p);
+                    final p = curve.transform(_pillCtrl.value).clamp(0.0, 1.0);
+                    final pillW = 56.0 * (isCollapsing ? (0.35 + 0.65 * p) : p);
                     final pillAlpha = isCollapsing
-                        ? p.clamp(0.0, 1.0)
-                        : (p * 1.8).clamp(0.0, 1.0);
+                        ? math.pow(p, 0.85).toDouble().clamp(0.0, 1.0)
+                        : (p * 2.4).clamp(0.0, 1.0);
                     final scale = _pressCtrl.value * _bounceCtrl.value;
 
                     final rt = _rippleCtrl.value;
                     final showRipple = _rippleCtrl.isAnimating && rt < 0.995;
-                    final rippleEase = _pillExpandCurve.transform(rt);
-                    final outerWaveW = pillW + 14.0 * rippleEase;
-                    final outerWaveH = 30.0 + 12.0 * rippleEase;
-                    final outerWaveAlpha =
-                        (math.pow(1.0 - rt, 1.45) * 0.26).clamp(0.0, 1.0);
-                    final innerWaveRadius = 10.0 + 28.0 * rippleEase;
-                    final innerWaveAlpha =
-                        (math.pow(1.0 - rt, 1.35) * 0.22).clamp(0.0, 1.0);
 
                     return SizedBox(
                       width: 56,
                       height: 30,
                       child: Stack(
-                        clipBehavior: Clip.none,
                         alignment: Alignment.center,
                         children: [
-                          if (showRipple && outerWaveAlpha > 0.005)
-                            OverflowBox(
-                              maxWidth: 80,
-                              maxHeight: 52,
-                              child: IgnorePointer(
-                                child: Container(
-                                  width: outerWaveW,
-                                  height: outerWaveH,
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(
-                                      outerWaveH / 2,
-                                    ),
-                                    color: scheme.primary.withValues(
-                                      alpha: outerWaveAlpha * 0.45,
-                                    ),
-                                    border: Border.all(
-                                      color: scheme.primary.withValues(
-                                        alpha: outerWaveAlpha,
-                                      ),
-                                      width: 1.5 * (1.0 - rt * 0.5),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          if (p > 0.005)
+                          // Native M3 NavigationBar indicator slot: ripple & expanding
+                          // capsule are BOTH clipped strictly inside the 56x30 stadium bounds.
+                          if (p > 0.005 || showRipple)
                             ClipRRect(
                               borderRadius: BorderRadius.circular(15),
                               child: SizedBox(
-                                width: pillW,
+                                width: 56,
                                 height: 30,
-                                child: Stack(
-                                  alignment: Alignment.center,
-                                  children: [
-                                    ColoredBox(
-                                      color: scheme.secondaryContainer
-                                          .withValues(alpha: pillAlpha),
-                                      child: const SizedBox.expand(),
-                                    ),
-                                    if (showRipple && innerWaveAlpha > 0.005)
-                                      IgnorePointer(
-                                        child: OverflowBox(
-                                          maxWidth: 96,
-                                          maxHeight: 96,
-                                          child: Container(
-                                            width: innerWaveRadius * 2,
-                                            height: innerWaveRadius * 2,
-                                            decoration: BoxDecoration(
-                                              shape: BoxShape.circle,
-                                              color: scheme.primary.withValues(
-                                                alpha: innerWaveAlpha,
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                  ],
+                                child: CustomPaint(
+                                  painter: _NavIndicatorRipplePainter(
+                                    pillWidth: pillW,
+                                    pillColor: scheme.secondaryContainer
+                                        .withValues(alpha: pillAlpha),
+                                    showRipple: showRipple,
+                                    rippleProgress: rt,
+                                    rippleOrigin: _tapOrigin,
+                                    rippleColor: scheme.onSurface,
+                                  ),
                                 ),
                               ),
                             ),
@@ -2380,6 +2452,107 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
       ),
     );
   }
+}
+
+class _NavIndicatorRipplePainter extends CustomPainter {
+  const _NavIndicatorRipplePainter({
+    required this.pillWidth,
+    required this.pillColor,
+    required this.showRipple,
+    required this.rippleProgress,
+    required this.rippleOrigin,
+    required this.rippleColor,
+  });
+
+  final double pillWidth;
+  final Color pillColor;
+  final bool showRipple;
+  final double rippleProgress;
+  final Offset rippleOrigin;
+  final Color rippleColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final h = size.height;
+    final r = h / 2;
+
+    // 1. Soft feathered M3 touch ripple blooming across the full-width stadium slot
+    //    (leads slightly ahead of the expanding active indicator pill, matching Android M3).
+    if (showRipple) {
+      final t = rippleProgress.clamp(0.0, 1.0);
+      final expandT = const Cubic(0.05, 0.70, 0.10, 1.0).transform(t);
+      final center = Offset.lerp(
+        rippleOrigin,
+        Offset(size.width / 2, size.height / 2),
+        (expandT * 0.65).clamp(0.0, 1.0),
+      )!;
+      final radius = 8.0 + 44.0 * expandT;
+      // Smooth envelope: quick ramp-in (0..0.15), gentle decay (0.15..1.0)
+      final fadeIn = (t / 0.14).clamp(0.0, 1.0);
+      final fadeOut = t <= 0.25
+          ? 1.0
+          : (1.0 - Curves.easeOutCubic.transform((t - 0.25) / 0.75))
+              .clamp(0.0, 1.0);
+      final alpha = (0.14 * fadeIn * fadeOut).clamp(0.0, 1.0);
+      if (alpha > 0.003) {
+        final rect = Rect.fromCircle(center: center, radius: radius);
+        final ripplePaint = Paint()
+          ..shader = RadialGradient(
+            colors: [
+              rippleColor.withValues(alpha: alpha),
+              rippleColor.withValues(alpha: alpha * 0.85),
+              rippleColor.withValues(alpha: 0.0),
+            ],
+            stops: const [0.0, 0.68, 1.0],
+          ).createShader(rect);
+        canvas.drawCircle(center, radius, ripplePaint);
+      }
+    }
+
+    // 2. Solid active indicator capsule expanding horizontally from center.
+    if (pillWidth > 0.5) {
+      final w = pillWidth.clamp(0.0, size.width);
+      final left = (size.width - w) / 2;
+      final pillRect = RRect.fromRectAndRadius(
+        Rect.fromLTWH(left, 0, w, h),
+        Radius.circular(math.min(r, w / 2)),
+      );
+      canvas.drawRRect(pillRect, Paint()..color = pillColor);
+    }
+
+    // 3. Subtle translucent highlight sweep over the expanding pill so the water-wave
+    //    remains perceptible over the solid indicator as well.
+    if (showRipple && pillWidth > 4.0) {
+      final t = rippleProgress.clamp(0.0, 1.0);
+      final expandT = const Cubic(0.05, 0.70, 0.10, 1.0).transform(t);
+      final fadeOut =
+          (1.0 - Curves.easeOut.transform(t)).clamp(0.0, 1.0);
+      final alpha = (0.10 * fadeOut).clamp(0.0, 1.0);
+      if (alpha > 0.003) {
+        final radius = 10.0 + 38.0 * expandT;
+        final rect = Rect.fromCircle(center: rippleOrigin, radius: radius);
+        final sweepPaint = Paint()
+          ..shader = RadialGradient(
+            colors: [
+              rippleColor.withValues(alpha: alpha),
+              rippleColor.withValues(alpha: alpha * 0.6),
+              rippleColor.withValues(alpha: 0.0),
+            ],
+            stops: const [0.0, 0.65, 1.0],
+          ).createShader(rect);
+        canvas.drawCircle(rippleOrigin, radius, sweepPaint);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _NavIndicatorRipplePainter oldDelegate) =>
+      oldDelegate.pillWidth != pillWidth ||
+      oldDelegate.pillColor != pillColor ||
+      oldDelegate.showRipple != showRipple ||
+      oldDelegate.rippleProgress != rippleProgress ||
+      oldDelegate.rippleOrigin != rippleOrigin ||
+      oldDelegate.rippleColor != rippleColor;
 }
 
 /// 1:1 port of ZeroInterruptClicker's AnimatedNavIcons.kt:
