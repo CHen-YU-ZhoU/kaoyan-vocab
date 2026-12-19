@@ -91,6 +91,7 @@ class _FlashcardPageState extends State<FlashcardPage>
   int _cardFlipCount = 0;
   int _cardTtsCount = 0;
   bool _forgotHintShown = false;
+  UndoRecord? _pendingForgotRecord;
   final Set<String> _seenWordKeysInSession = {};
 
   Offset _dragOffset = Offset.zero;
@@ -177,6 +178,7 @@ class _FlashcardPageState extends State<FlashcardPage>
     _cardFlipCount = 0;
     _cardTtsCount = 0;
     _forgotHintShown = false;
+    _pendingForgotRecord = null;
   }
 
   bool _hasMnemonicHint(VocabEntry entry, WordProgress progress) =>
@@ -189,8 +191,27 @@ class _FlashcardPageState extends State<FlashcardPage>
     final progress = widget.store.progressFor(entry.wordKey);
 
     if (!_forgotHintShown && _hasMnemonicHint(entry, progress)) {
-      HapticFeedback.selectionClick();
-      setState(() => _forgotHintShown = true);
+      final responseMs = DateTime.now()
+          .difference(_cardShownAt)
+          .inMilliseconds
+          .clamp(0, 600000);
+      final isRequeued = _seenWordKeysInSession.contains(entry.wordKey);
+      HapticFeedback.mediumImpact();
+      final record = widget.store.markForgot(
+        entry.wordKey,
+        entry: entry,
+        sessionId: _sessionId,
+        scopeKey: widget.sequentialScopeKey,
+        order: _order,
+        responseMs: responseMs,
+        flipped: _cardFlipped,
+        flipCount: _cardFlipCount,
+        ttsCount: _cardTtsCount,
+        inputMethod: 'button',
+        reverseMode: _reverseMode,
+        requeueEnabled: _requeueEnabled,
+        isRequeued: isRequeued,
+      );
       widget.store.logInteraction(
         type: 'mnemonic_hint',
         source: StudyTimeSource.flashcard.wireName,
@@ -199,6 +220,10 @@ class _FlashcardPageState extends State<FlashcardPage>
         entry: entry,
         meta: {'flipped': _isFlipped},
       );
+      setState(() {
+        _forgotHintShown = true;
+        _pendingForgotRecord = record;
+      });
       if (_isFlipped &&
           entry.hasMnemonic &&
           _backScrollController.hasClients) {
@@ -409,37 +434,60 @@ class _FlashcardPageState extends State<FlashcardPage>
     final prevForgot = _forgotInSession;
     final prevForgottenIds = Set<String>.from(_sessionForgottenIds);
 
-    final record = forgot
-        ? widget.store.markForgot(
-            entry.wordKey,
-            entry: entry,
-            sessionId: _sessionId,
-            scopeKey: widget.sequentialScopeKey,
-            order: _order,
-            responseMs: responseMs,
-            flipped: wasFlipped,
-            flipCount: flipCount,
-            ttsCount: ttsCount,
-            inputMethod: effectiveMethod,
-            reverseMode: _reverseMode,
-            requeueEnabled: _requeueEnabled,
-            isRequeued: isRequeued,
-          )
-        : widget.store.markKnown(
-            entry.wordKey,
-            entry: entry,
-            sessionId: _sessionId,
-            scopeKey: widget.sequentialScopeKey,
-            order: _order,
-            responseMs: responseMs,
-            flipped: wasFlipped,
-            flipCount: flipCount,
-            ttsCount: ttsCount,
-            inputMethod: effectiveMethod,
-            reverseMode: _reverseMode,
-            requeueEnabled: _requeueEnabled,
-            isRequeued: isRequeued,
-          );
+    final pendingForgot = _pendingForgotRecord;
+    final effectiveForgot = forgot || pendingForgot != null;
+    final UndoRecord record;
+    if (pendingForgot != null) {
+      // Already counted as forgot on the initial "不会" tap; never double-count
+      // on "仍不会", and keep forgot semantics/requeue even if user then taps "认识".
+      record = pendingForgot;
+      if (!forgot) {
+        widget.store.logInteraction(
+          type: 'hint_assisted_know',
+          source: StudyTimeSource.flashcard.wireName,
+          sessionId: _sessionId,
+          scopeKey: widget.sequentialScopeKey,
+          entry: entry,
+          meta: {
+            'inputMethod': effectiveMethod,
+            'responseMs': responseMs,
+          },
+          persistNow: true,
+        );
+      }
+    } else {
+      record = forgot
+          ? widget.store.markForgot(
+              entry.wordKey,
+              entry: entry,
+              sessionId: _sessionId,
+              scopeKey: widget.sequentialScopeKey,
+              order: _order,
+              responseMs: responseMs,
+              flipped: wasFlipped,
+              flipCount: flipCount,
+              ttsCount: ttsCount,
+              inputMethod: effectiveMethod,
+              reverseMode: _reverseMode,
+              requeueEnabled: _requeueEnabled,
+              isRequeued: isRequeued,
+            )
+          : widget.store.markKnown(
+              entry.wordKey,
+              entry: entry,
+              sessionId: _sessionId,
+              scopeKey: widget.sequentialScopeKey,
+              order: _order,
+              responseMs: responseMs,
+              flipped: wasFlipped,
+              flipCount: flipCount,
+              ttsCount: ttsCount,
+              inputMethod: effectiveMethod,
+              reverseMode: _reverseMode,
+              requeueEnabled: _requeueEnabled,
+              isRequeued: isRequeued,
+            );
+    }
     _seenWordKeysInSession.add(entry.wordKey);
 
     _undoStack.add(
@@ -453,7 +501,7 @@ class _FlashcardPageState extends State<FlashcardPage>
       ),
     );
 
-    if (forgot) {
+    if (effectiveForgot) {
       _forgotInSession++;
       _sessionForgottenIds.add(entry.id);
       if (_requeueEnabled) {
@@ -511,7 +559,19 @@ class _FlashcardPageState extends State<FlashcardPage>
   }
 
   void _undoLast() {
-    if (_isAnimatingOut || _undoStack.isEmpty) return;
+    if (_isAnimatingOut) return;
+    if (_pendingForgotRecord != null) {
+      HapticFeedback.selectionClick();
+      final record = _pendingForgotRecord!;
+      widget.store.undo(record);
+      setState(() {
+        _dragOffset = Offset.zero;
+        _forgotHintShown = false;
+        _pendingForgotRecord = null;
+      });
+      return;
+    }
+    if (_undoStack.isEmpty) return;
     HapticFeedback.selectionClick();
     final step = _undoStack.removeLast();
     widget.store.undo(step.storeRecord);
@@ -812,11 +872,16 @@ class _FlashcardPageState extends State<FlashcardPage>
               ),
               const SizedBox(width: 4),
               IconButton(
-                tooltip: '撤销上一张 (Z)',
-                onPressed: _undoStack.isEmpty ? null : _undoLast,
+                tooltip: _pendingForgotRecord != null ? '撤销不会记录 (Z)' : '撤销上一张 (Z)',
+                onPressed: (_undoStack.isEmpty && _pendingForgotRecord == null)
+                    ? null
+                    : _undoLast,
                 icon: Badge(
-                  isLabelVisible: _undoStack.isNotEmpty,
-                  label: Text('${_undoStack.length}'),
+                  isLabelVisible:
+                      _undoStack.isNotEmpty || _pendingForgotRecord != null,
+                  label: Text(
+                    '${_undoStack.length + (_pendingForgotRecord != null ? 1 : 0)}',
+                  ),
                   backgroundColor: scheme.secondary,
                   textColor: scheme.onSecondary,
                   child: const Icon(Icons.undo_rounded),

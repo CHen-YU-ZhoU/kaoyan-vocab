@@ -2278,7 +2278,7 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
     super.initState();
     _pillCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 380),
+      duration: const Duration(milliseconds: 580),
       reverseDuration: const Duration(milliseconds: 120),
       value: widget.selected ? 1.0 : 0.0,
     );

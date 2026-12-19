@@ -408,7 +408,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('Flashcard forgot button shows mnemonic hint first, second tap marks forgot',
+  testWidgets('Flashcard forgot counts on first tap, no double-count on second tap or hint-assisted know, and requeues',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     final store = VocabStore();
@@ -434,6 +434,16 @@ void main() {
         unit: 1,
         lesson: 1,
         order: 2,
+        mnemonic: 's + carce -> 稀少珍贵',
+      ),
+      VocabEntry(
+        id: 't3',
+        wordKey: 'vivid',
+        word: 'vivid',
+        meaning: 'adj. 生动的',
+        unit: 1,
+        lesson: 1,
+        order: 3,
       ),
     ];
 
@@ -444,27 +454,65 @@ void main() {
           tts: tts,
           title: 'Test Deck',
           entries: entries,
-          requeueEnabled: false,
+          requeueEnabled: true,
         ),
       ),
     );
     await tester.pump(const Duration(milliseconds: 200));
 
-    // 1st click on 不会 button -> reveals mnemonic hint, does NOT mark forgot yet
+    // 1. 1st tap on 不会 -> immediately counts 1 forgot & shows hint
     expect(find.text('不会'), findsOneWidget);
     await tester.tap(find.text('不会'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
     expect(find.text('词根 / 助记提示'), findsOneWidget);
     expect(find.text('仍不会'), findsOneWidget);
-    expect(store.progressFor('ambition').forgetCount, 0);
+    expect(store.progressFor('ambition').forgetCount, 1);
 
-    // 2nd click on 仍不会 button -> commits forgot and advances to next card
+    // Undo on same card rolls back the pending forgot cleanly
+    await tester.tap(find.byIcon(Icons.undo_rounded));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(store.progressFor('ambition').forgetCount, 0);
+    expect(find.text('不会'), findsOneWidget);
+
+    // Tap 不会 again (counts 1), then tap 仍不会 -> does NOT double count
+    await tester.tap(find.text('不会'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(store.progressFor('ambition').forgetCount, 1);
+
     await tester.tap(find.text('仍不会'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
     expect(store.progressFor('ambition').forgetCount, 1);
+    expect(store.progressFor('ambition').isLatestError, isTrue);
     expect(find.text('scarce'), findsOneWidget);
+    expect(find.text('1 / 4'), findsNothing); // ambition was requeued (3 -> 4)
+    expect(find.text('2 / 4'), findsOneWidget);
+
+    // 2. On scarce: tap 不会 (counts 1 forgot), then tap 认识 ->
+    // slides right (know direction), backend stays forgot (knowCount == 0), requeues!
+    await tester.tap(find.text('不会'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(store.progressFor('scarce').forgetCount, 1);
+    expect(store.progressFor('scarce').knowCount, 0);
+
+    await tester.tap(find.text('认识'));
+    await tester.pump();
+    // Mid-animation check: card moves RIGHT (+x) toward "认识"
+    await tester.pump(const Duration(milliseconds: 80));
+    final transforms = tester.widgetList<Transform>(find.byType(Transform));
+    final movedRight = transforms.any((t) => t.transform.getTranslation().x > 0);
+    expect(movedRight, isTrue);
+
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(store.progressFor('scarce').forgetCount, 1);
+    expect(store.progressFor('scarce').knowCount, 0);
+    expect(store.progressFor('scarce').isLatestError, isTrue);
+    expect(find.text('vivid'), findsOneWidget);
+    expect(find.text('3 / 5'), findsOneWidget); // scarce was requeued too (4 -> 5)
 
     expect(tester.takeException(), isNull);
   });
