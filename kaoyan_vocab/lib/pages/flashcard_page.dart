@@ -941,8 +941,6 @@ class _FlashcardPageState extends State<FlashcardPage>
     final swipeRatio = (_dragOffset.dx / 120.0).clamp(-1.0, 1.0);
     final dragProgress = (_dragOffset.dx.abs() / 160.0).clamp(0.0, 1.0);
     final rotationZ = swipeRatio * 0.095;
-    final swipeAccent = swipeRatio < 0 ? scheme.error : scheme.tertiary;
-    final dragGlowAlpha = (dragProgress * 0.24).clamp(0.0, 0.24);
 
     return UiInspectTag(
       page: '抽卡页',
@@ -987,8 +985,6 @@ class _FlashcardPageState extends State<FlashcardPage>
                         final showBack = angle > math.pi / 2;
                         // Subtle mid-turn perspective scale dip so 3D flip feels thick & tactile
                         final depthScale = 1.0 - 0.045 * math.sin(angle);
-                        final sheenIntensity =
-                            (math.sin(angle) * 0.14).clamp(0.0, 0.14);
 
                         final face = showBack
                             ? Transform(
@@ -1012,78 +1008,15 @@ class _FlashcardPageState extends State<FlashcardPage>
                                 ),
                                 boxShadow: [
                                   BoxShadow(
-                                    color: (dragProgress > 0.04
-                                            ? swipeAccent
-                                            : scheme.shadow)
-                                        .withValues(
-                                      alpha: dragProgress > 0.04
-                                          ? dragGlowAlpha
-                                          : 0.08,
+                                    color: scheme.shadow.withValues(
+                                      alpha: 0.06,
                                     ),
-                                    blurRadius: 18 + 16 * dragProgress,
-                                    spreadRadius: dragProgress * 2,
-                                    offset: Offset(
-                                      0,
-                                      6 + 6 * dragProgress,
-                                    ),
+                                    blurRadius: 14,
+                                    offset: const Offset(0, 4),
                                   ),
                                 ],
                               ),
-                              child: ClipRRect(
-                                borderRadius: BorderRadius.circular(
-                                  ExpressiveRadii.xl,
-                                ),
-                                child: Stack(
-                                  fit: StackFit.expand,
-                                  children: [
-                                    face,
-                                    if (sheenIntensity > 0.005)
-                                      IgnorePointer(
-                                        child: DecoratedBox(
-                                          decoration: BoxDecoration(
-                                            gradient: LinearGradient(
-                                              begin: Alignment(
-                                                -1.4 + eased * 2.8,
-                                                -0.4,
-                                              ),
-                                              end: Alignment(
-                                                -0.4 + eased * 2.8,
-                                                0.4,
-                                              ),
-                                              colors: [
-                                                Colors.white.withValues(
-                                                  alpha: 0.0,
-                                                ),
-                                                Colors.white.withValues(
-                                                  alpha: sheenIntensity,
-                                                ),
-                                                Colors.white.withValues(
-                                                  alpha: 0.0,
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    if (dragProgress > 0.04)
-                                      IgnorePointer(
-                                        child: DecoratedBox(
-                                          decoration: BoxDecoration(
-                                            borderRadius: BorderRadius.circular(
-                                              ExpressiveRadii.xl,
-                                            ),
-                                            border: Border.all(
-                                              color: swipeAccent.withValues(
-                                                alpha: dragProgress * 0.55,
-                                              ),
-                                              width: 2.0,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                              ),
+                              child: face,
                             ),
                           ),
                         );

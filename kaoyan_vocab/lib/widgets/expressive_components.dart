@@ -2050,10 +2050,12 @@ class _ExpressiveNavShellState extends State<ExpressiveNavShell>
   late final AnimationController _transitionCtrl;
   late final Animation<double> _fadeAnim;
   late final Animation<double> _scaleAnim;
+  late int _previousIndex;
 
   @override
   void initState() {
     super.initState();
+    _previousIndex = widget.currentIndex;
     // Exact TabContentHost pacing: 15ms delay + 145ms fade + 155ms scale(0.994->1.0)
     _transitionCtrl = AnimationController(
       vsync: this,
@@ -2076,6 +2078,7 @@ class _ExpressiveNavShellState extends State<ExpressiveNavShell>
   void didUpdateWidget(covariant ExpressiveNavShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.currentIndex != widget.currentIndex) {
+      _previousIndex = oldWidget.currentIndex;
       _transitionCtrl.forward(from: 0.0);
     }
   }
@@ -2135,6 +2138,11 @@ class _ExpressiveNavShellState extends State<ExpressiveNavShell>
                           child: _ClassicM3NavBarItem(
                             destination: widget.destinations[i],
                             selected: i == widget.currentIndex,
+                            peerDirection: (i == widget.currentIndex
+                                    ? _previousIndex - widget.currentIndex
+                                    : widget.currentIndex - i)
+                                .sign,
+                            isVerticalAxis: true,
                             onTap: () {
                               if (i != widget.currentIndex) {
                                 HapticFeedback.selectionClick();
@@ -2161,6 +2169,7 @@ class _ExpressiveNavShellState extends State<ExpressiveNavShell>
       bottomNavigationBar: _ClassicM3NavigationBar(
         destinations: widget.destinations,
         currentIndex: widget.currentIndex,
+        previousIndex: _previousIndex,
         onSelected: (i) {
           if (i != widget.currentIndex) {
             HapticFeedback.selectionClick();
@@ -2176,11 +2185,13 @@ class _ClassicM3NavigationBar extends StatelessWidget {
   const _ClassicM3NavigationBar({
     required this.destinations,
     required this.currentIndex,
+    required this.previousIndex,
     required this.onSelected,
   });
 
   final List<ExpressiveNavDestination> destinations;
   final int currentIndex;
+  final int previousIndex;
   final ValueChanged<int> onSelected;
 
   @override
@@ -2211,6 +2222,11 @@ class _ClassicM3NavigationBar extends StatelessWidget {
                       child: _ClassicM3NavBarItem(
                         destination: destinations[i],
                         selected: i == currentIndex,
+                        peerDirection: (i == currentIndex
+                                ? previousIndex - currentIndex
+                                : currentIndex - i)
+                            .sign,
+                        isVerticalAxis: false,
                         onTap: () => onSelected(i),
                       ),
                     ),
@@ -2224,20 +2240,29 @@ class _ClassicM3NavigationBar extends StatelessWidget {
   }
 }
 
-/// 1:1 port of ZeroInterruptClicker's ClassicM3NavBarItem (MainScreen.kt):
-/// - Pill expansion: 420ms Cubic(0.18, 0.88, 0.24, 1.0)
-/// - Press scale: spring(dampingRatio=1.0, stiffness=1500) to 0.92
-/// - Select bounce: snap 0.92 -> 1.06 in 100ms FastOutSlowIn -> 1.0 via spring(0.56, 460)
+/// Video-matched M3 NavigationBar indicator item:
+/// - Entering (~240ms): soft neutral mist ripple leads from the departing tab side,
+///   then the translucent pill breathes outward (w: 0.50->1.0, h: 0.74->1.0) with
+///   directional alpha wipe (0.06 -> 0.45 -> 0.75 -> 0.93 -> 1.00) while the filled
+///   icon snaps to 0.80x and springs 0.80 -> 1.05 -> 1.00.
+/// - Leaving (~110ms): icon switches to outlined immediately while the pill wipes
+///   out from the edge facing the newly selected tab.
 class _ClassicM3NavBarItem extends StatefulWidget {
   const _ClassicM3NavBarItem({
     required this.destination,
     required this.selected,
     required this.onTap,
+    this.peerDirection = 0,
+    this.isVerticalAxis = false,
   });
 
   final ExpressiveNavDestination destination;
   final bool selected;
   final VoidCallback onTap;
+  /// Direction (-1, 0, +1) pointing toward the peer tab (previous tab when entering,
+  /// next tab when leaving) so the wave sweeps smoothly across the navigation axis.
+  final int peerDirection;
+  final bool isVerticalAxis;
 
   @override
   State<_ClassicM3NavBarItem> createState() => _ClassicM3NavBarItemState();
@@ -2245,29 +2270,23 @@ class _ClassicM3NavBarItem extends StatefulWidget {
 
 class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
     with TickerProviderStateMixin {
-  static const Curve _pillExpandCurve = Cubic(0.05, 0.70, 0.10, 1.0);
-  static const Curve _pillCollapseCurve = Curves.easeInCubic;
+  static const Curve _pillExpandCurve = Cubic(0.16, 0.84, 0.24, 1.0);
 
   late final AnimationController _pillCtrl;
-  late final AnimationController _rippleCtrl;
   late final AnimationController _pressCtrl;
   late final AnimationController _bounceCtrl;
-  Offset _tapOrigin = const Offset(28, 15);
+  int _activeDirection = 0;
   int _bounceGen = 0;
 
   @override
   void initState() {
     super.initState();
+    _activeDirection = widget.peerDirection;
     _pillCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 250),
+      duration: const Duration(milliseconds: 240),
       reverseDuration: const Duration(milliseconds: 110),
       value: widget.selected ? 1.0 : 0.0,
-    );
-    _rippleCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 300),
-      value: 1.0,
     );
     _pressCtrl = AnimationController.unbounded(vsync: this, value: 1.0);
     _bounceCtrl = AnimationController.unbounded(vsync: this, value: 1.0);
@@ -2275,28 +2294,28 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
 
   Future<void> _playSelectBounce() async {
     final gen = ++_bounceGen;
-    _bounceCtrl.value = 0.92;
+    // Matches video icon bbox progression: 1.00 (f15) -> 0.80 (f16) -> 0.91 (f17)
+    // -> 1.00 (f18) -> 1.04 (f19) -> 1.00 (f20).
+    _bounceCtrl.value = 0.80;
     await _bounceCtrl.animateTo(
-      1.05,
-      duration: const Duration(milliseconds: 85),
-      curve: Curves.fastOutSlowIn,
+      1.045,
+      duration: const Duration(milliseconds: 120),
+      curve: const Cubic(0.22, 1.0, 0.36, 1.0),
     );
     if (!mounted || gen != _bounceGen) return;
-    _runSpring(_bounceCtrl, 1.0, dampingRatio: 0.62, stiffness: 520);
+    _runSpring(_bounceCtrl, 1.0, dampingRatio: 0.68, stiffness: 520);
   }
 
   @override
   void didUpdateWidget(covariant _ClassicM3NavBarItem oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.selected != widget.selected) {
+      _activeDirection = widget.peerDirection;
       if (widget.selected) {
-        _pillCtrl.forward();
-        _rippleCtrl.forward(from: 0.0);
+        _pillCtrl.forward(from: 0.0);
         _playSelectBounce();
       } else {
         _pillCtrl.reverse();
-        _rippleCtrl.stop();
-        _rippleCtrl.value = 1.0;
         _bounceGen++;
         _bounceCtrl.value = 1.0;
       }
@@ -2306,7 +2325,6 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
   @override
   void dispose() {
     _pillCtrl.dispose();
-    _rippleCtrl.dispose();
     _pressCtrl.dispose();
     _bounceCtrl.dispose();
     super.dispose();
@@ -2324,10 +2342,12 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final isDark = scheme.brightness == Brightness.dark;
     final iconColor =
         widget.selected ? scheme.onSecondaryContainer : scheme.onSurfaceVariant;
     final labelColor =
         widget.selected ? scheme.onSurface : scheme.onSurfaceVariant;
+    final mistColor = isDark ? scheme.onSurfaceVariant : Colors.black;
 
     final tabSymbol = switch (widget.destination.kind) {
       ExpressiveNavTabKind.courses => 'NavTab.courses (CoursesPage)',
@@ -2346,24 +2366,7 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
         cursor: SystemMouseCursors.click,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTapDown: (details) {
-            final box = context.findRenderObject() as RenderBox?;
-            if (box != null && box.hasSize) {
-              // Map tap position into the 56x30 indicator local coordinate space
-              final pillLeft = (box.size.width - 56.0) / 2;
-              final pillTop = (box.size.height - 47.0) / 2;
-              _tapOrigin = Offset(
-                (details.localPosition.dx - pillLeft).clamp(10.0, 46.0),
-                (details.localPosition.dy - pillTop).clamp(6.0, 24.0),
-              );
-            } else {
-              _tapOrigin = const Offset(28, 15);
-            }
-            _setPressed(true);
-            if (!widget.selected) {
-              _rippleCtrl.forward(from: 0.0);
-            }
-          },
+          onTapDown: (_) => _setPressed(true),
           onTapUp: (_) => _setPressed(false),
           onTapCancel: () => _setPressed(false),
           onTap: widget.onTap,
@@ -2374,50 +2377,34 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
                 AnimatedBuilder(
                   animation: Listenable.merge([
                     _pillCtrl,
-                    _rippleCtrl,
                     _pressCtrl,
                     _bounceCtrl,
                   ]),
                   builder: (context, child) {
+                    final rawT = _pillCtrl.value;
                     final isCollapsing =
                         _pillCtrl.status == AnimationStatus.reverse;
-                    final curve =
-                        isCollapsing ? _pillCollapseCurve : _pillExpandCurve;
-                    final p = curve.transform(_pillCtrl.value).clamp(0.0, 1.0);
-                    final pillW = 56.0 * (isCollapsing ? (0.35 + 0.65 * p) : p);
-                    final pillAlpha = isCollapsing
-                        ? math.pow(p, 0.85).toDouble().clamp(0.0, 1.0)
-                        : (p * 2.4).clamp(0.0, 1.0);
                     final scale = _pressCtrl.value * _bounceCtrl.value;
-
-                    final rt = _rippleCtrl.value;
-                    final showRipple = _rippleCtrl.isAnimating && rt < 0.995;
 
                     return SizedBox(
                       width: 56,
                       height: 30,
                       child: Stack(
+                        clipBehavior: Clip.none,
                         alignment: Alignment.center,
                         children: [
-                          // Native M3 NavigationBar indicator slot: ripple & expanding
-                          // capsule are BOTH clipped strictly inside the 56x30 stadium bounds.
-                          if (p > 0.005 || showRipple)
-                            ClipRRect(
-                              borderRadius: BorderRadius.circular(15),
-                              child: SizedBox(
-                                width: 56,
-                                height: 30,
-                                child: CustomPaint(
-                                  painter: _NavIndicatorRipplePainter(
-                                    pillWidth: pillW,
-                                    pillColor: scheme.secondaryContainer
-                                        .withValues(alpha: pillAlpha),
-                                    showRipple: showRipple,
-                                    rippleProgress: rt,
-                                    rippleOrigin: _tapOrigin,
-                                    rippleColor: scheme.onSurface,
-                                  ),
-                                ),
+                          if (rawT > 0.004)
+                            CustomPaint(
+                              size: const Size(56, 30),
+                              painter: _VideoMatchedNavPillPainter(
+                                progress: rawT,
+                                isCollapsing: isCollapsing,
+                                expandCurve: _pillExpandCurve,
+                                pillColor: scheme.secondaryContainer,
+                                mistColor: mistColor,
+                                isDark: isDark,
+                                peerDirection: _activeDirection,
+                                isVerticalAxis: widget.isVerticalAxis,
                               ),
                             ),
                           Transform.scale(scale: scale, child: child),
@@ -2454,105 +2441,199 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
   }
 }
 
-class _NavIndicatorRipplePainter extends CustomPainter {
-  const _NavIndicatorRipplePainter({
-    required this.pillWidth,
+class _VideoMatchedNavPillPainter extends CustomPainter {
+  const _VideoMatchedNavPillPainter({
+    required this.progress,
+    required this.isCollapsing,
+    required this.expandCurve,
     required this.pillColor,
-    required this.showRipple,
-    required this.rippleProgress,
-    required this.rippleOrigin,
-    required this.rippleColor,
+    required this.mistColor,
+    required this.isDark,
+    required this.peerDirection,
+    required this.isVerticalAxis,
   });
 
-  final double pillWidth;
+  final double progress;
+  final bool isCollapsing;
+  final Curve expandCurve;
   final Color pillColor;
-  final bool showRipple;
-  final double rippleProgress;
-  final Offset rippleOrigin;
-  final Color rippleColor;
+  final Color mistColor;
+  final bool isDark;
+  final int peerDirection;
+  final bool isVerticalAxis;
 
   @override
   void paint(Canvas canvas, Size size) {
+    final w = size.width;
     final h = size.height;
-    final r = h / 2;
+    final t = progress.clamp(0.0, 1.0);
+    final dir = peerDirection.toDouble();
 
-    // 1. Soft feathered M3 touch ripple blooming across the full-width stadium slot
-    //    (leads slightly ahead of the expanding active indicator pill, matching Android M3).
-    if (showRipple) {
-      final t = rippleProgress.clamp(0.0, 1.0);
-      final expandT = const Cubic(0.05, 0.70, 0.10, 1.0).transform(t);
-      final center = Offset.lerp(
-        rippleOrigin,
-        Offset(size.width / 2, size.height / 2),
-        (expandT * 0.65).clamp(0.0, 1.0),
-      )!;
-      final radius = 8.0 + 44.0 * expandT;
-      // Smooth envelope: quick ramp-in (0..0.15), gentle decay (0.15..1.0)
-      final fadeIn = (t / 0.14).clamp(0.0, 1.0);
-      final fadeOut = t <= 0.25
-          ? 1.0
-          : (1.0 - Curves.easeOutCubic.transform((t - 0.25) / 0.75))
-              .clamp(0.0, 1.0);
-      final alpha = (0.14 * fadeIn * fadeOut).clamp(0.0, 1.0);
-      if (alpha > 0.003) {
-        final rect = Rect.fromCircle(center: center, radius: radius);
-        final ripplePaint = Paint()
-          ..shader = RadialGradient(
-            colors: [
-              rippleColor.withValues(alpha: alpha),
-              rippleColor.withValues(alpha: alpha * 0.85),
-              rippleColor.withValues(alpha: 0.0),
-            ],
-            stops: const [0.0, 0.68, 1.0],
-          ).createShader(rect);
-        canvas.drawCircle(center, radius, ripplePaint);
-      }
-    }
-
-    // 2. Solid active indicator capsule expanding horizontally from center.
-    if (pillWidth > 0.5) {
-      final w = pillWidth.clamp(0.0, size.width);
-      final left = (size.width - w) / 2;
-      final pillRect = RRect.fromRectAndRadius(
-        Rect.fromLTWH(left, 0, w, h),
-        Radius.circular(math.min(r, w / 2)),
+    if (isCollapsing) {
+      // Exact match to departing tab (f15 -> f18, ~100ms):
+      // pill narrows modestly while wiping faster from the edge facing the new tab.
+      final easeOut = Curves.easeOutCubic.transform(t);
+      final pw = w * (0.56 + 0.44 * easeOut);
+      final ph = h * (0.88 + 0.12 * t);
+      final rect = Rect.fromCenter(
+        center: Offset(w / 2, h / 2),
+        width: pw,
+        height: ph,
       );
-      canvas.drawRRect(pillRect, Paint()..color = pillColor);
+      final rrect = RRect.fromRectAndRadius(
+        rect,
+        Radius.circular(math.min(pw, ph) / 2),
+      );
+      final nearAlpha = math.pow(t, 1.85).toDouble().clamp(0.0, 1.0);
+      final farAlpha = math.pow(t, 1.12).toDouble().clamp(0.0, 1.0);
+      if (farAlpha <= 0.004) return;
+
+      final paint = Paint();
+      if (dir != 0) {
+        final (Alignment begin, Alignment end) = isVerticalAxis
+            ? (
+                dir > 0 ? Alignment.bottomCenter : Alignment.topCenter,
+                dir > 0 ? Alignment.topCenter : Alignment.bottomCenter,
+              )
+            : (
+                dir > 0 ? Alignment.centerRight : Alignment.centerLeft,
+                dir > 0 ? Alignment.centerLeft : Alignment.centerRight,
+              );
+        paint.shader = LinearGradient(
+          begin: begin,
+          end: end,
+          colors: [
+            pillColor.withValues(alpha: nearAlpha),
+            pillColor.withValues(alpha: farAlpha),
+          ],
+        ).createShader(rect);
+      } else {
+        paint.color = pillColor.withValues(alpha: (nearAlpha + farAlpha) * 0.5);
+      }
+      canvas.drawRRect(rrect, paint);
+      return;
     }
 
-    // 3. Subtle translucent highlight sweep over the expanding pill so the water-wave
-    //    remains perceptible over the solid indicator as well.
-    if (showRipple && pillWidth > 4.0) {
-      final t = rippleProgress.clamp(0.0, 1.0);
-      final expandT = const Cubic(0.05, 0.70, 0.10, 1.0).transform(t);
-      final fadeOut =
-          (1.0 - Curves.easeOut.transform(t)).clamp(0.0, 1.0);
-      final alpha = (0.10 * fadeOut).clamp(0.0, 1.0);
-      if (alpha > 0.003) {
-        final radius = 10.0 + 38.0 * expandT;
-        final rect = Rect.fromCircle(center: rippleOrigin, radius: radius);
-        final sweepPaint = Paint()
-          ..shader = RadialGradient(
-            colors: [
-              rippleColor.withValues(alpha: alpha),
-              rippleColor.withValues(alpha: alpha * 0.6),
-              rippleColor.withValues(alpha: 0.0),
-            ],
-            stops: const [0.0, 0.65, 1.0],
-          ).createShader(rect);
-        canvas.drawCircle(rippleOrigin, radius, sweepPaint);
-      }
+    // Settled state: crisp solid 56x30 stadium pill with zero overhead.
+    if (t >= 0.99) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(Offset.zero & size, Radius.circular(h / 2)),
+        Paint()..color = pillColor,
+      );
+      return;
     }
+
+    // --- ENTERING CHOREOGRAPHY (matched frame-by-frame to f16 -> f20) ---
+    final shapeEase = expandCurve.transform(t).clamp(0.0, 1.0);
+
+    // 1. Soft desaturated mist ripple leading on the departing-tab side (f16 -> f18).
+    //    Video: f16 neutral gray [-18,-18,-18] (~7% black on light bg) at prev-tab side,
+    //    dissolving smoothly as the tinted pill blooms across to full opacity.
+    final mistIn = (t / 0.14).clamp(0.0, 1.0);
+    final mistOut = t <= 0.22
+        ? 1.0
+        : (1.0 - Curves.easeOutCubic.transform((t - 0.22) / 0.58))
+            .clamp(0.0, 1.0);
+    final peakMistAlpha = isDark ? 0.14 : 0.085;
+    final mistAlpha = (peakMistAlpha * mistIn * mistOut).clamp(0.0, 1.0);
+    if (mistAlpha > 0.003) {
+      final travel = Curves.easeOutCubic.transform((t / 0.68).clamp(0.0, 1.0));
+      final shiftX = isVerticalAxis ? 0.0 : dir * w * 0.24 * (1.0 - travel);
+      final shiftY = isVerticalAxis ? dir * h * 0.28 * (1.0 - travel) : 0.0;
+      final mistW = w * (0.64 + 0.40 * travel);
+      final mistH = h * (0.80 + 0.26 * travel);
+      final mistCenter = Offset(w / 2 + shiftX, h / 2 + shiftY);
+      final baseR = mistH / 2;
+      final circleRect = Rect.fromCircle(center: Offset.zero, radius: baseR);
+      final mistPaint = Paint()
+        ..shader = RadialGradient(
+          colors: [
+            mistColor.withValues(alpha: mistAlpha),
+            mistColor.withValues(alpha: mistAlpha * 0.68),
+            mistColor.withValues(alpha: 0.0),
+          ],
+          stops: const [0.0, 0.48, 1.0],
+        ).createShader(circleRect);
+      canvas.save();
+      canvas.translate(mistCenter.dx, mistCenter.dy);
+      canvas.scale(mistW / mistH, 1.0);
+      canvas.drawCircle(Offset.zero, baseR, mistPaint);
+      canvas.restore();
+    }
+
+    // 2. Translucent pill breathing outward in width & height (never hard opaque on frame 1!).
+    //    Matches video: f16≈0.06, f17≈0.45, f18≈0.74, f19≈0.92, f20≈1.00.
+    final alphaU = ((t - 0.12) / 0.62).clamp(0.0, 1.0);
+    final baseAlpha = Curves.easeOutQuad.transform(alphaU);
+    if (baseAlpha <= 0.004) return;
+
+    final pw = w * (0.50 + 0.50 * shapeEase);
+    final ph = h * (0.74 + 0.26 * shapeEase);
+    final cx = w / 2 +
+        (isVerticalAxis ? 0.0 : dir * w * 0.08 * (1.0 - shapeEase));
+    final cy = h / 2 +
+        (isVerticalAxis ? dir * h * 0.10 * (1.0 - shapeEase) : 0.0);
+    final rect = Rect.fromCenter(
+      center: Offset(cx, cy),
+      width: pw,
+      height: ph,
+    );
+    final radius = math.min(pw, ph) / 2;
+    final rrect = RRect.fromRectAndRadius(rect, Radius.circular(radius));
+
+    // Soft feathered outer skirt while in motion (resolves cleanly to 0px at rest).
+    final softness = (1.0 - Curves.easeOut.transform(t)).clamp(0.0, 1.0);
+    if (softness > 0.05) {
+      final skirtSpread = 3.2 * softness;
+      final skirtRect = rect.inflate(skirtSpread);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          skirtRect,
+          Radius.circular(math.min(skirtRect.width, skirtRect.height) / 2),
+        ),
+        Paint()..color = pillColor.withValues(alpha: baseAlpha * 0.26 * softness),
+      );
+    }
+
+    // Directional opacity gradient so the leading (far) side locks into full saturation
+    // slightly before the trailing (departing-tab) side finishes blending from mist -> blue.
+    final leadAlpha = (baseAlpha * 1.18).clamp(0.0, 1.0);
+    final trailAlpha =
+        (baseAlpha * (0.60 + 0.40 * baseAlpha)).clamp(0.0, 1.0);
+    final pillPaint = Paint();
+    if (dir != 0 && baseAlpha < 0.98) {
+      final (Alignment begin, Alignment end) = isVerticalAxis
+          ? (
+              dir > 0 ? Alignment.topCenter : Alignment.bottomCenter,
+              dir > 0 ? Alignment.bottomCenter : Alignment.topCenter,
+            )
+          : (
+              dir > 0 ? Alignment.centerLeft : Alignment.centerRight,
+              dir > 0 ? Alignment.centerRight : Alignment.centerLeft,
+            );
+      pillPaint.shader = LinearGradient(
+        begin: begin,
+        end: end,
+        colors: [
+          pillColor.withValues(alpha: leadAlpha),
+          pillColor.withValues(alpha: trailAlpha),
+        ],
+      ).createShader(rect);
+    } else {
+      pillPaint.color = pillColor.withValues(alpha: baseAlpha);
+    }
+    canvas.drawRRect(rrect, pillPaint);
   }
 
   @override
-  bool shouldRepaint(covariant _NavIndicatorRipplePainter oldDelegate) =>
-      oldDelegate.pillWidth != pillWidth ||
+  bool shouldRepaint(covariant _VideoMatchedNavPillPainter oldDelegate) =>
+      oldDelegate.progress != progress ||
+      oldDelegate.isCollapsing != isCollapsing ||
       oldDelegate.pillColor != pillColor ||
-      oldDelegate.showRipple != showRipple ||
-      oldDelegate.rippleProgress != rippleProgress ||
-      oldDelegate.rippleOrigin != rippleOrigin ||
-      oldDelegate.rippleColor != rippleColor;
+      oldDelegate.mistColor != mistColor ||
+      oldDelegate.isDark != isDark ||
+      oldDelegate.peerDirection != peerDirection ||
+      oldDelegate.isVerticalAxis != isVerticalAxis;
 }
 
 /// 1:1 port of ZeroInterruptClicker's AnimatedNavIcons.kt:
