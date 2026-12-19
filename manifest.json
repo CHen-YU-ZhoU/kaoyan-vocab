@@ -1,0 +1,35 @@
+{
+    "name": "考研词卡",
+    "short_name": "考研词卡",
+    "start_url": ".",
+    "display": "standalone",
+    "background_color": "#006494",
+    "theme_color": "#006494",
+    "description": "考研英语高频核心词抽卡软件（精简版 2933 词）",
+    "orientation": "portrait-primary",
+    "prefer_related_applications": false,
+    "icons": [
+        {
+            "src": "icons/Icon-192.png",
+            "sizes": "192x192",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/Icon-512.png",
+            "sizes": "512x512",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/Icon-maskable-192.png",
+            "sizes": "192x192",
+            "type": "image/png",
+            "purpose": "maskable"
+        },
+        {
+            "src": "icons/Icon-maskable-512.png",
+            "sizes": "512x512",
+            "type": "image/png",
+            "purpose": "maskable"
+        }
+    ]
+}
