@@ -2251,8 +2251,9 @@ class _IndicatorInkWell extends InkResponse {
   }
 }
 
-/// Navigation bar / rail item reusing Flutter's official Material 3
-/// [NavigationIndicator] + `_IndicatorInkWell` (`InkResponse` with `InkRipple`).
+/// Navigation bar / rail item pairing Flutter's M3 `_IndicatorInkWell`
+/// (`InkResponse` with `InkRipple`) with a crisp center-outward expanding
+/// capsule indicator (`_InsideOutNavPill`).
 class _ClassicM3NavBarItem extends StatefulWidget {
   const _ClassicM3NavBarItem({
     required this.destination,
@@ -2278,8 +2279,8 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
     super.initState();
     _pillCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 580),
-      reverseDuration: const Duration(milliseconds: 120),
+      duration: const Duration(milliseconds: 540),
+      reverseDuration: const Duration(milliseconds: 180),
       value: widget.selected ? 1.0 : 0.0,
     );
   }
@@ -2289,7 +2290,7 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.selected != widget.selected) {
       if (widget.selected) {
-        _pillCtrl.forward();
+        _pillCtrl.forward(from: 0.0);
       } else {
         _pillCtrl.reverse();
       }
@@ -2350,13 +2351,14 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
                 height: 30,
                 child: Stack(
                   alignment: Alignment.center,
+                  clipBehavior: Clip.none,
                   children: [
-                    NavigationIndicator(
+                    _InsideOutNavPill(
                       animation: _pillCtrl,
                       width: 56,
                       height: 30,
-                      shape: const StadiumBorder(),
                       color: scheme.secondaryContainer,
+                      bloomTint: scheme.primary,
                     ),
                     _AnimatedTabIcon(
                       kind: widget.destination.kind,
@@ -2384,6 +2386,114 @@ class _ClassicM3NavBarItemState extends State<_ClassicM3NavBarItem>
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Tactile Material 3 Expressive navigation capsule that clearly blooms outward
+/// from a tiny central core (circle -> short pill -> full stadium capsule) with
+/// true geometry end-caps and a subtle center-to-rim tonal pulse on entry, then
+/// smoothly contracts back inward on exit.
+class _InsideOutNavPill extends StatelessWidget {
+  const _InsideOutNavPill({
+    required this.animation,
+    required this.width,
+    required this.height,
+    required this.color,
+    required this.bloomTint,
+  });
+
+  static const Curve _heightEnterCurve = Cubic(0.18, 0.88, 0.28, 1.0);
+  static const Curve _widthEnterCurve = Cubic(0.20, 1.09, 0.32, 1.0);
+  static const Curve _exitCurve = Curves.easeInCubic;
+
+  final Animation<double> animation;
+  final double width;
+  final double height;
+  final Color color;
+  final Color bloomTint;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: animation,
+      builder: (context, _) {
+        final t = animation.value;
+        if (t <= 0.001) {
+          return const SizedBox.shrink();
+        }
+
+        final isReversing = animation.status == AnimationStatus.reverse;
+        final double curW;
+        final double curH;
+        final double opacity;
+        double pulseAlpha = 0.0;
+        double pulseRadius = 0.0;
+
+        if (isReversing) {
+          final e = _exitCurve.transform(t);
+          curW = 10.0 + (width - 10.0) * e;
+          curH = 12.0 + (height - 12.0) * e;
+          opacity = (t / 0.85).clamp(0.0, 1.0);
+        } else {
+          // Fast opacity ramp so the pill is clearly visible while still small at center.
+          opacity = Curves.easeOut.transform((t / 0.14).clamp(0.0, 1.0));
+          // Vertical core blooms first from 8px -> full height.
+          final hProgress =
+              _heightEnterCurve.transform((t / 0.64).clamp(0.0, 1.0));
+          curH = 8.0 + (height - 8.0) * hProgress;
+          // Horizontal sweep lags 4% behind core bloom with subtle expressive overshoot.
+          final wRaw = ((t - 0.04) / 0.96).clamp(0.0, 1.0);
+          final wProgress = _widthEnterCurve.transform(wRaw);
+          curW = math.max(curH, 8.0 + (width - 8.0) * wProgress);
+
+          if (t < 0.96) {
+            final wave = Curves.easeOutCubic.transform(t);
+            pulseRadius = 0.25 + 1.05 * wave;
+            pulseAlpha = (1.0 - wave) * 0.18;
+          }
+        }
+
+        final pillRadius = BorderRadius.circular(curH / 2);
+
+        return OverflowBox(
+          minWidth: 0,
+          maxWidth: width + 8,
+          minHeight: 0,
+          maxHeight: height + 4,
+          alignment: Alignment.center,
+          child: Opacity(
+            opacity: opacity,
+            child: ClipRRect(
+              borderRadius: pillRadius,
+              child: Container(
+                width: curW,
+                height: curH,
+                decoration: BoxDecoration(
+                  color: color,
+                  borderRadius: pillRadius,
+                ),
+                child: pulseAlpha > 0.004
+                    ? DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: RadialGradient(
+                            center: Alignment.center,
+                            radius: pulseRadius,
+                            colors: [
+                              bloomTint.withValues(alpha: pulseAlpha),
+                              bloomTint.withValues(alpha: pulseAlpha * 0.35),
+                              bloomTint.withValues(alpha: 0.0),
+                            ],
+                            stops: const [0.0, 0.55, 1.0],
+                          ),
+                        ),
+                      )
+                    : null,
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }
@@ -3061,5 +3171,210 @@ class _MeaningSegmentRow extends StatelessWidget {
           : (bg: const Color(0xFFECE0FF), fg: const Color(0xFF2F1B52));
     }
     return (bg: scheme.secondaryContainer, fg: scheme.onSecondaryContainer);
+  }
+}
+
+/// Material 3 Expressive example-sentence card displaying an authentic Kaoyan
+/// past-exam sentence (with verified year/paper badge) or curated example,
+/// highlighting the target word inline and offering optional TTS playback.
+class VocabExampleCard extends StatelessWidget {
+  const VocabExampleCard({
+    super.key,
+    required this.word,
+    required this.example,
+    this.exampleZh = '',
+    this.exampleSource = '',
+    this.onSpeak,
+    this.compact = false,
+  });
+
+  final String word;
+  final String example;
+  final String exampleZh;
+  final String exampleSource;
+  final VoidCallback? onSpeak;
+  final bool compact;
+
+  List<TextSpan> _highlightTargetWord(
+    String sentence,
+    String targetWord,
+    TextStyle baseStyle,
+    TextStyle highlightStyle,
+  ) {
+    final cleaned = targetWord.trim();
+    if (cleaned.isEmpty) {
+      return [TextSpan(text: sentence, style: baseStyle)];
+    }
+
+    // Build flexible word-boundary pattern covering exact word + common inflections
+    final stem = cleaned.length >= 4 && cleaned.endsWith('e')
+        ? cleaned.substring(0, cleaned.length - 1)
+        : (cleaned.length >= 4 && cleaned.endsWith('y')
+            ? cleaned.substring(0, cleaned.length - 1)
+            : cleaned);
+    final escapedWord = RegExp.escape(cleaned);
+    final escapedStem = RegExp.escape(stem);
+    final patternStr = cleaned.length >= 4
+        ? r'\b(?:' +
+            escapedWord +
+            r'(?:s|es|ed|d|ing|er|est|ly)?|' +
+            escapedStem +
+            r'(?:ies|ied|ier|iest|ing|ed|es|s|ise|ize|ised|ized|ising|izing|our|or))\b'
+        : r'\b' + escapedWord + r'(?:s|es|ed|ing)?\b';
+
+    final regex = RegExp(patternStr, caseSensitive: false);
+    final matches = regex.allMatches(sentence).toList();
+    if (matches.isEmpty) {
+      return [TextSpan(text: sentence, style: baseStyle)];
+    }
+
+    final spans = <TextSpan>[];
+    var cursor = 0;
+    for (final m in matches) {
+      if (m.start > cursor) {
+        spans.add(
+          TextSpan(text: sentence.substring(cursor, m.start), style: baseStyle),
+        );
+      }
+      spans.add(
+        TextSpan(
+          text: sentence.substring(m.start, m.end),
+          style: highlightStyle,
+        ),
+      );
+      cursor = m.end;
+    }
+    if (cursor < sentence.length) {
+      spans.add(TextSpan(text: sentence.substring(cursor), style: baseStyle));
+    }
+    return spans;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    final hasSource = exampleSource.trim().isNotEmpty;
+
+    final enBaseStyle = (compact ? textTheme.bodyMedium : textTheme.bodyLarge)
+            ?.copyWith(
+              color: scheme.onSurface,
+              fontSize: compact ? 14 : 15,
+              height: 1.55,
+            ) ??
+        TextStyle(color: scheme.onSurface, fontSize: compact ? 14 : 15, height: 1.55);
+
+    final enHighlightStyle = enBaseStyle.copyWith(
+      color: scheme.primary,
+      fontWeight: FontWeight.w700,
+    );
+
+    return UiInspectTag(
+      page: '共享组件',
+      label: hasSource ? '考研真题例句卡片' : '精选例句卡片',
+      symbol: 'VocabExampleCard',
+      file: 'lib/widgets/expressive_components.dart',
+      line: 3178,
+      child: Container(
+        padding: EdgeInsets.all(compact ? 12 : 14),
+        decoration: BoxDecoration(
+          color: scheme.secondaryContainer.withValues(alpha: 0.32),
+          borderRadius: BorderRadius.circular(ExpressiveRadii.lg),
+          border: Border.all(
+            color: scheme.secondary.withValues(alpha: 0.16),
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  hasSource
+                      ? Icons.school_rounded
+                      : Icons.format_quote_rounded,
+                  size: 16,
+                  color: scheme.secondary,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  hasSource ? '真题例句' : '精选例句',
+                  style: textTheme.labelMedium?.copyWith(
+                    color: scheme.secondary,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                if (hasSource) ...[
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: scheme.tertiaryContainer,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        exampleSource.trim(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: textTheme.labelSmall?.copyWith(
+                          color: scheme.onTertiaryContainer,
+                          fontWeight: FontWeight.w700,
+                          fontSize: 10.5,
+                        ),
+                      ),
+                    ),
+                  ),
+                ] else
+                  const Spacer(),
+                if (hasSource) const Spacer(),
+                if (onSpeak != null)
+                  SizedBox(
+                    width: 28,
+                    height: 28,
+                    child: IconButton(
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(),
+                      tooltip: '朗读例句',
+                      onPressed: onSpeak,
+                      icon: Icon(
+                        Icons.volume_up_rounded,
+                        size: 17,
+                        color: scheme.secondary,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text.rich(
+              TextSpan(
+                children: _highlightTargetWord(
+                  example,
+                  word,
+                  enBaseStyle,
+                  enHighlightStyle,
+                ),
+              ),
+            ),
+            if (exampleZh.trim().isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                exampleZh.trim(),
+                style: textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                  fontSize: compact ? 12.5 : 13.5,
+                  height: 1.5,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 }

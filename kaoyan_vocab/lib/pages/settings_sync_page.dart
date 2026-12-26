@@ -898,6 +898,62 @@ class _SettingsSyncPageState extends State<SettingsSyncPage> {
               widget.store.updateSettings(settings.copyWith(speechRate: v));
             },
           ),
+          const SizedBox(height: 12),
+          ExpressiveSliderBlock(
+            label: '听词速度',
+            valueBadge: '${settings.listenRate.toStringAsFixed(1)}×',
+            value: settings.listenRate.clamp(0.5, 2.0),
+            min: 0.5,
+            max: 2.0,
+            divisions: 15,
+            floatingLabelBuilder: (v) => '${v.toStringAsFixed(1)}×',
+            trailingAction: Material(
+              color: Theme.of(context).colorScheme.primaryContainer,
+              shape: const StadiumBorder(),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                customBorder: const StadiumBorder(),
+                onTap: () {
+                  unawaited(
+                    widget.tts.speakWordAndMeaning(
+                      'ambition',
+                      'n. 野心，抱负，理想',
+                      accent: settings.accent,
+                      rate: settings.listenRate,
+                    ),
+                  );
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.headphones_rounded,
+                        size: 14,
+                        color: Theme.of(context).colorScheme.onPrimaryContainer,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '试听',
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color:
+                              Theme.of(context).colorScheme.onPrimaryContainer,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            onChanged: (v) {
+              widget.store.updateSettings(settings.copyWith(listenRate: v));
+            },
+          ),
           const SizedBox(height: 10),
           ExpressiveSwitchRow(
             title: '自动朗读',

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -32,6 +33,8 @@ class VocabStore extends ChangeNotifier {
   VocabDataset? _dataset;
   bool _initialized = false;
   bool _isSyncing = false;
+  bool _disposed = false;
+  bool _deferredNotifyScheduled = false;
   String? _loadError;
   String _deviceId = '';
 
@@ -70,7 +73,33 @@ class VocabStore extends ChangeNotifier {
   }
 
   @override
+  void notifyListeners() {
+    if (_disposed) return;
+    try {
+      final scheduler = SchedulerBinding.instance;
+      final phase = scheduler.schedulerPhase;
+      if (phase == SchedulerPhase.persistentCallbacks ||
+          phase == SchedulerPhase.midFrameMicrotasks) {
+        if (!_deferredNotifyScheduled) {
+          _deferredNotifyScheduled = true;
+          scheduler.addPostFrameCallback((_) {
+            _deferredNotifyScheduled = false;
+            if (!_disposed) {
+              super.notifyListeners();
+            }
+          });
+        }
+        return;
+      }
+    } catch (_) {
+      // Pure unit tests without a SchedulerBinding notify synchronously.
+    }
+    super.notifyListeners();
+  }
+
+  @override
   void dispose() {
+    _disposed = true;
     _realtimeSyncTimer?.cancel();
     _syncService.dispose();
     super.dispose();
@@ -785,7 +814,7 @@ class VocabStore extends ChangeNotifier {
   int nextSequentialIndex(String scopeKey, List<VocabEntry> entries) {
     if (entries.isEmpty) return 0;
     final stored = _seqCursors[scopeKey];
-    if (stored != null && stored.index > 0 && stored.index < entries.length) {
+    if (stored != null && stored.index >= 0 && stored.index < entries.length) {
       return stored.index;
     }
     // Fallback: locate the last reviewed entry in this ordered sequence and continue right after it.

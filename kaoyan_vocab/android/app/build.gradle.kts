@@ -31,7 +31,7 @@ android {
 
     buildTypes {
         release {
-            // Unified signing across all devices using the local debug keystore.
+            // Keep existing device-compatible keystore for seamless overwrite upgrades.
             signingConfig = signingConfigs.getByName("debug")
         }
     }

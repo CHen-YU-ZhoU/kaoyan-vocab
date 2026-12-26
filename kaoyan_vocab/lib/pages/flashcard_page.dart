@@ -53,6 +53,8 @@ class _SessionUndoStep {
     required this.previousKnown,
     required this.previousForgot,
     required this.previousForgottenIds,
+    required this.previousSeenWordKeys,
+    required this.previousSeenEntryIds,
   });
 
   final UndoRecord storeRecord;
@@ -61,6 +63,8 @@ class _SessionUndoStep {
   final int previousKnown;
   final int previousForgot;
   final Set<String> previousForgottenIds;
+  final Set<String> previousSeenWordKeys;
+  final Set<String> previousSeenEntryIds;
 }
 
 class _FlashcardPageState extends State<FlashcardPage>
@@ -93,10 +97,12 @@ class _FlashcardPageState extends State<FlashcardPage>
   bool _forgotHintShown = false;
   UndoRecord? _pendingForgotRecord;
   final Set<String> _seenWordKeysInSession = {};
+  final Set<String> _seenEntryIdsInSession = {};
 
   Offset _dragOffset = Offset.zero;
   Offset _swipeStartOffset = Offset.zero;
   Offset _swipeTargetOffset = Offset.zero;
+  int _animationEpoch = 0;
   bool _isAnimatingOut = false;
   bool _isDialogOpen = false;
   bool _completed = false;
@@ -184,7 +190,7 @@ class _FlashcardPageState extends State<FlashcardPage>
   bool _hasMnemonicHint(VocabEntry entry, WordProgress progress) =>
       entry.hasMnemonic || progress.note.isNotEmpty;
 
-  void _handleForgotButtonTap() {
+  void _handleForgotButtonTap({String inputMethod = 'button'}) {
     if (_isAnimatingOut || _completed) return;
     final entry = _currentEntry;
     if (entry == null) return;
@@ -207,7 +213,7 @@ class _FlashcardPageState extends State<FlashcardPage>
         flipped: _cardFlipped,
         flipCount: _cardFlipCount,
         ttsCount: _cardTtsCount,
-        inputMethod: 'button',
+        inputMethod: inputMethod,
         reverseMode: _reverseMode,
         requeueEnabled: _requeueEnabled,
         isRequeued: isRequeued,
@@ -224,6 +230,7 @@ class _FlashcardPageState extends State<FlashcardPage>
         _forgotHintShown = true;
         _pendingForgotRecord = record;
       });
+      _saveSequentialCursorForCurrent();
       if (_isFlipped &&
           entry.hasMnemonic &&
           _backScrollController.hasClients) {
@@ -238,7 +245,7 @@ class _FlashcardPageState extends State<FlashcardPage>
       return;
     }
 
-    unawaited(_commitDecision(forgot: true, inputMethod: 'button'));
+    unawaited(_commitDecision(forgot: true, inputMethod: inputMethod));
   }
 
   @override
@@ -282,12 +289,16 @@ class _FlashcardPageState extends State<FlashcardPage>
       widget.store.finishStudySession(_sessionId!, completed: _completed);
     }
 
+    _animationEpoch++;
+    _swipeController.stop();
+    _isAnimatingOut = false;
     _queue = list;
     _currentIndex = list.isEmpty ? 0 : startIndex.clamp(0, list.length - 1);
     _knownInSession = known;
     _forgotInSession = forgot;
     _sessionForgottenIds.clear();
     _seenWordKeysInSession.clear();
+    _seenEntryIdsInSession.clear();
     _undoStack.clear();
     _completed = _queue.isEmpty;
     _dragOffset = Offset.zero;
@@ -376,6 +387,32 @@ class _FlashcardPageState extends State<FlashcardPage>
     );
   }
 
+  void _speakExample(VocabEntry entry) {
+    if (!entry.hasExample) return;
+    _cardTtsCount++;
+    final settings = widget.store.settings;
+    widget.store.logInteraction(
+      type: 'tts_play',
+      source: StudyTimeSource.flashcard.wireName,
+      sessionId: _sessionId,
+      scopeKey: widget.sequentialScopeKey,
+      entry: entry,
+      meta: {
+        'accent': settings.accent,
+        'rate': settings.speechRate,
+        'manual': true,
+        'target': 'example',
+      },
+    );
+    unawaited(
+      widget.tts.speak(
+        entry.example,
+        accent: settings.accent,
+        rate: settings.speechRate,
+      ),
+    );
+  }
+
   void _toggleFlip() {
     if (_isAnimatingOut || _completed) return;
     HapticFeedback.selectionClick();
@@ -412,7 +449,6 @@ class _FlashcardPageState extends State<FlashcardPage>
     final effectiveMethod =
         inputMethod ?? (fromSwipe ? 'swipe' : 'button');
 
-    _isAnimatingOut = true;
     if (forgot) {
       HapticFeedback.mediumImpact();
     } else {
@@ -422,17 +458,37 @@ class _FlashcardPageState extends State<FlashcardPage>
     final screenWidth = MediaQuery.sizeOf(context).width;
     final direction = forgot ? -1.0 : 1.0;
 
+    final myEpoch = ++_animationEpoch;
+    setState(() {
+      _isAnimatingOut = true;
+    });
+    _swipeController.stop();
     _swipeStartOffset = _dragOffset;
-    _swipeTargetOffset = Offset(direction * math.max(screenWidth * 0.85, 360), 18);
-    await _swipeController.forward(from: 0.0);
+    _swipeTargetOffset =
+        Offset(direction * math.max(screenWidth * 0.85, 360), 18);
+    try {
+      await _swipeController.forward(from: 0.0).orCancel;
+    } on TickerCanceled {
+      if (mounted && _animationEpoch == myEpoch) {
+        setState(() {
+          _isAnimatingOut = false;
+          _dragOffset = Offset.zero;
+        });
+      }
+      return;
+    }
 
-    if (!mounted) return;
+    if (!mounted || _animationEpoch != myEpoch) {
+      return;
+    }
 
     final prevQueue = List<VocabEntry>.from(_queue);
     final prevIndex = _currentIndex;
     final prevKnown = _knownInSession;
     final prevForgot = _forgotInSession;
     final prevForgottenIds = Set<String>.from(_sessionForgottenIds);
+    final prevSeenWordKeys = Set<String>.from(_seenWordKeysInSession);
+    final prevSeenEntryIds = Set<String>.from(_seenEntryIdsInSession);
 
     final pendingForgot = _pendingForgotRecord;
     final effectiveForgot = forgot || pendingForgot != null;
@@ -489,6 +545,7 @@ class _FlashcardPageState extends State<FlashcardPage>
             );
     }
     _seenWordKeysInSession.add(entry.wordKey);
+    _seenEntryIdsInSession.add(entry.id);
 
     _undoStack.add(
       _SessionUndoStep(
@@ -498,6 +555,8 @@ class _FlashcardPageState extends State<FlashcardPage>
         previousKnown: prevKnown,
         previousForgot: prevForgot,
         previousForgottenIds: prevForgottenIds,
+        previousSeenWordKeys: prevSeenWordKeys,
+        previousSeenEntryIds: prevSeenEntryIds,
       ),
     );
 
@@ -533,17 +592,38 @@ class _FlashcardPageState extends State<FlashcardPage>
         unawaited(widget.store.syncNow(silent: true));
       }
     } else {
-      if (_order == StudyOrder.original && widget.sequentialScopeKey != null) {
-        widget.store.saveSequentialCursor(
-          widget.sequentialScopeKey!,
-          _currentIndex,
-        );
-      }
+      _saveSequentialCursorForCurrent();
       _saveSnapshot();
       _maybeAutoSpeak(isFront: true);
     }
 
     setState(() {});
+  }
+
+  /// Computes the next uncompleted index in the original `widget.entries` list
+  /// so requeued duplicates never inflate the saved sequential cursor and skip
+  /// unseen words on re-entry.
+  int _computeOriginalSequentialIndex() {
+    if (widget.entries.isEmpty || _currentIndex >= _queue.length) return 0;
+    // The first remaining card that has NOT been answered in this session is the
+    // true next original word; requeued (already answered) duplicates must not
+    // drag the cursor backwards, and the raw queue index must not push it forward.
+    for (var i = _currentIndex; i < _queue.length; i++) {
+      final candidate = _queue[i];
+      if (_seenEntryIdsInSession.contains(candidate.id)) continue;
+      final idx = widget.entries.indexWhere((e) => e.id == candidate.id);
+      if (idx >= 0) return idx;
+    }
+    return 0;
+  }
+
+  void _saveSequentialCursorForCurrent() {
+    if (_order == StudyOrder.original && widget.sequentialScopeKey != null) {
+      widget.store.saveSequentialCursor(
+        widget.sequentialScopeKey!,
+        _computeOriginalSequentialIndex(),
+      );
+    }
   }
 
   void _requeueEntry(VocabEntry entry) {
@@ -559,7 +639,18 @@ class _FlashcardPageState extends State<FlashcardPage>
   }
 
   void _undoLast() {
-    if (_isAnimatingOut) return;
+    // If a card is currently flying off-screen, cancel the outgoing animation
+    // immediately instead of dropping the undo tap!
+    if (_isAnimatingOut) {
+      HapticFeedback.selectionClick();
+      _animationEpoch++;
+      _swipeController.stop();
+      setState(() {
+        _isAnimatingOut = false;
+        _dragOffset = Offset.zero;
+      });
+      return;
+    }
     if (_pendingForgotRecord != null) {
       HapticFeedback.selectionClick();
       final record = _pendingForgotRecord!;
@@ -571,31 +662,54 @@ class _FlashcardPageState extends State<FlashcardPage>
       });
       return;
     }
-    if (_undoStack.isEmpty) return;
+    if (_undoStack.isEmpty) {
+      // Nothing recorded in this session yet (e.g. re-entered a deck mid-way):
+      // step back to the previous card so the button is never a dead end.
+      if (_currentIndex <= 0 || _completed) return;
+      HapticFeedback.selectionClick();
+      _animationEpoch++;
+      _swipeController.stop();
+      setState(() {
+        _currentIndex--;
+        _isAnimatingOut = false;
+        _dragOffset = Offset.zero;
+        _flipController.value = 0.0;
+      });
+      _resetBackScroll();
+      _resetCardMetrics();
+      _saveSnapshot();
+      _saveSequentialCursorForCurrent();
+      _maybeAutoSpeak(isFront: true);
+      return;
+    }
     HapticFeedback.selectionClick();
     final step = _undoStack.removeLast();
     widget.store.undo(step.storeRecord);
+    _animationEpoch++;
+    _swipeController.stop();
     setState(() {
-      _queue = step.previousQueue;
+      _queue = List<VocabEntry>.from(step.previousQueue);
       _currentIndex = step.previousIndex;
       _knownInSession = step.previousKnown;
       _forgotInSession = step.previousForgot;
       _sessionForgottenIds
         ..clear()
         ..addAll(step.previousForgottenIds);
+      _seenWordKeysInSession
+        ..clear()
+        ..addAll(step.previousSeenWordKeys);
+      _seenEntryIdsInSession
+        ..clear()
+        ..addAll(step.previousSeenEntryIds);
       _completed = false;
+      _isAnimatingOut = false;
       _dragOffset = Offset.zero;
       _flipController.value = 0.0;
     });
     _resetBackScroll();
     _resetCardMetrics();
     _saveSnapshot();
-    if (_order == StudyOrder.original && widget.sequentialScopeKey != null) {
-      widget.store.saveSequentialCursor(
-        widget.sequentialScopeKey!,
-        _currentIndex,
-      );
-    }
+    _saveSequentialCursorForCurrent();
     _maybeAutoSpeak(isFront: true);
   }
 
@@ -696,6 +810,11 @@ class _FlashcardPageState extends State<FlashcardPage>
       Navigator.of(context).maybePop();
       return KeyEventResult.handled;
     }
+    if (key == LogicalKeyboardKey.keyZ ||
+        key == LogicalKeyboardKey.backspace) {
+      _undoLast();
+      return KeyEventResult.handled;
+    }
     if (_completed) return KeyEventResult.ignored;
 
     if (key == LogicalKeyboardKey.space || key == LogicalKeyboardKey.enter) {
@@ -706,7 +825,7 @@ class _FlashcardPageState extends State<FlashcardPage>
         key == LogicalKeyboardKey.keyA ||
         key == LogicalKeyboardKey.digit1 ||
         key == LogicalKeyboardKey.keyJ) {
-      unawaited(_commitDecision(forgot: true, inputMethod: 'keyboard'));
+      _handleForgotButtonTap(inputMethod: 'keyboard');
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowRight ||
@@ -733,12 +852,14 @@ class _FlashcardPageState extends State<FlashcardPage>
       _speakCurrent();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.keyZ ||
-        key == LogicalKeyboardKey.backspace) {
-      _undoLast();
-      return KeyEventResult.handled;
-    }
     return KeyEventResult.ignored;
+  }
+
+  void _onDragStart(DragStartDetails details) {
+    if (_isAnimatingOut || _completed) return;
+    if (_swipeController.isAnimating) {
+      _swipeController.stop();
+    }
   }
 
   void _onDragUpdate(DragUpdateDetails details) {
@@ -751,20 +872,31 @@ class _FlashcardPageState extends State<FlashcardPage>
     });
   }
 
-  void _onDragEnd(DragEndDetails details) {
-    if (_isAnimatingOut || _completed) return;
-    final vx = details.velocity.pixelsPerSecond.dx;
-    if (_dragOffset.dx < -105 || vx < -720) {
-      unawaited(_commitDecision(forgot: true, fromSwipe: true));
-      return;
-    }
-    if (_dragOffset.dx > 105 || vx > 720) {
-      unawaited(_commitDecision(forgot: false, fromSwipe: true));
-      return;
-    }
+  void _snapBackCard() {
+    if (_isAnimatingOut || _dragOffset == Offset.zero) return;
     _swipeStartOffset = _dragOffset;
     _swipeTargetOffset = Offset.zero;
     _swipeController.forward(from: 0.0);
+  }
+
+  void _onDragCancel() {
+    _snapBackCard();
+  }
+
+  void _onDragEnd(DragEndDetails details) {
+    if (_isAnimatingOut || _completed) return;
+    final vx = details.velocity.pixelsPerSecond.dx;
+    // Require matching direction & minimum displacement for fast-flick swipes so
+    // pulling back to cancel a drag never accidentally commits the opposite decision.
+    if (_dragOffset.dx < -105 || (_dragOffset.dx < -42 && vx < -780)) {
+      unawaited(_commitDecision(forgot: true, fromSwipe: true));
+      return;
+    }
+    if (_dragOffset.dx > 105 || (_dragOffset.dx > 42 && vx > 780)) {
+      unawaited(_commitDecision(forgot: false, fromSwipe: true));
+      return;
+    }
+    _snapBackCard();
   }
 
   @override
@@ -781,7 +913,10 @@ class _FlashcardPageState extends State<FlashcardPage>
           focusNode: _focusNode,
           autofocus: true,
           onKeyEvent: _handleKeyEvent,
-          child: Scaffold(
+          child: ExcludeFocus(
+            // Prevent action buttons from stealing keyboard focus so Space/Enter
+            // always flips the card and Z always undoes reliably.
+            child: Scaffold(
             backgroundColor: scheme.surface,
             body: SafeArea(
               child: _completed
@@ -814,6 +949,7 @@ class _FlashcardPageState extends State<FlashcardPage>
                       ],
                     ),
             ),
+          ),
           ),
         );
       },
@@ -872,15 +1008,23 @@ class _FlashcardPageState extends State<FlashcardPage>
               ),
               const SizedBox(width: 4),
               IconButton(
-                tooltip: _pendingForgotRecord != null ? '撤销不会记录 (Z)' : '撤销上一张 (Z)',
-                onPressed: (_undoStack.isEmpty && _pendingForgotRecord == null)
+                tooltip: _isAnimatingOut
+                    ? '取消滑出 (Z)'
+                    : (_pendingForgotRecord != null
+                        ? '撤销不会记录 (Z)'
+                        : (_undoStack.isEmpty ? '回到上一张 (Z)' : '撤销上一张 (Z)')),
+                onPressed: (_undoStack.isEmpty &&
+                        _pendingForgotRecord == null &&
+                        !_isAnimatingOut &&
+                        _currentIndex <= 0)
                     ? null
                     : _undoLast,
                 icon: Badge(
-                  isLabelVisible:
-                      _undoStack.isNotEmpty || _pendingForgotRecord != null,
+                  isLabelVisible: _undoStack.isNotEmpty ||
+                      _pendingForgotRecord != null ||
+                      _isAnimatingOut,
                   label: Text(
-                    '${_undoStack.length + (_pendingForgotRecord != null ? 1 : 0)}',
+                    '${_undoStack.length + (_pendingForgotRecord != null ? 1 : 0) + (_isAnimatingOut ? 1 : 0)}',
                   ),
                   backgroundColor: scheme.secondary,
                   textColor: scheme.onSecondary,
@@ -982,8 +1126,10 @@ class _FlashcardPageState extends State<FlashcardPage>
       line: 733,
       child: GestureDetector(
         onTap: _toggleFlip,
+        onHorizontalDragStart: _onDragStart,
         onHorizontalDragUpdate: _onDragUpdate,
         onHorizontalDragEnd: _onDragEnd,
+        onHorizontalDragCancel: _onDragCancel,
         child: Transform.translate(
           offset: _dragOffset,
           child: Transform.rotate(
@@ -1352,7 +1498,17 @@ class _FlashcardPageState extends State<FlashcardPage>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     MeaningFormattedText(meaning: entry.meaning, fontSize: 18),
-                    const SizedBox(height: 20),
+                    if (entry.hasExample) ...[
+                      const SizedBox(height: 16),
+                      VocabExampleCard(
+                        word: entry.word,
+                        example: entry.example,
+                        exampleZh: entry.exampleZh,
+                        exampleSource: entry.exampleSource,
+                        onSpeak: () => _speakExample(entry),
+                      ),
+                    ],
+                    const SizedBox(height: 16),
                     UiInspectTag(
                       page: '抽卡页',
                       label: '个人笔记入口框',
@@ -1861,6 +2017,17 @@ class _FlashcardPageState extends State<FlashcardPage>
                       onPressed: _restartWithForgotten,
                       icon: const Icon(Icons.replay_rounded),
                       label: Text('再刷本轮不会的 $forgottenCount 个词'),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ],
+                if (_undoStack.isNotEmpty) ...[
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.tonalIcon(
+                      onPressed: _undoLast,
+                      icon: const Icon(Icons.undo_rounded),
+                      label: const Text('撤销最后一张 (Z)'),
                     ),
                   ),
                   const SizedBox(height: 10),

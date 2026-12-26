@@ -83,6 +83,15 @@ class _ReviewHubPageState extends State<ReviewHubPage>
   int? _browseUnit;
   int? _browseLesson;
 
+  bool _fabExpanded = false;
+  bool _isListening = false;
+  bool _isListenPaused = false;
+  List<VocabEntry> _listenQueue = const [];
+  int _listenIndex = 0;
+  String _listenPhase = 'en';
+  int _listenRunToken = 0;
+  final GlobalKey _playingRowKey = GlobalKey();
+
   DateTime? _dwellSegmentStart;
   Timer? _dwellFlushTimer;
   String? _reviewSessionId;
@@ -90,6 +99,11 @@ class _ReviewHubPageState extends State<ReviewHubPage>
   bool _appResumed = true;
 
   bool get _shouldTrackDwell => widget.isActive && !_inSubRoute && _appResumed;
+
+  VocabEntry? get _currentListeningEntry =>
+      (_isListening && _listenIndex >= 0 && _listenIndex < _listenQueue.length)
+          ? _listenQueue[_listenIndex]
+          : null;
 
   @override
   void initState() {
@@ -104,6 +118,12 @@ class _ReviewHubPageState extends State<ReviewHubPage>
     if (oldWidget.isActive != widget.isActive) {
       if (!widget.isActive) {
         _stopDwellTracking(endSession: true);
+        if (_fabExpanded) {
+          setState(() => _fabExpanded = false);
+        }
+        if (_isListening && !_isListenPaused) {
+          _pauseListening();
+        }
       } else {
         _syncDwellTracking();
       }
@@ -229,6 +249,9 @@ class _ReviewHubPageState extends State<ReviewHubPage>
   }
 
   Future<void> _pushFlashcardRoute(MaterialPageRoute<void> route) async {
+    if (_isListening) {
+      _stopListening();
+    }
     _inSubRoute = true;
     _stopDwellTracking(endSession: false);
     try {
@@ -241,9 +264,220 @@ class _ReviewHubPageState extends State<ReviewHubPage>
     }
   }
 
+  void _startListening(List<VocabEntry> entries, {int startIndex = 0}) {
+    if (entries.isEmpty) return;
+    HapticFeedback.selectionClick();
+    final queue = List<VocabEntry>.of(entries);
+    final clampedStart = startIndex.clamp(0, queue.length - 1);
+    final token = ++_listenRunToken;
+    setState(() {
+      _listenQueue = queue;
+      _listenIndex = clampedStart;
+      _isListening = true;
+      _isListenPaused = false;
+      _listenPhase = 'en';
+    });
+    widget.store.logInteraction(
+      type: 'listen_start',
+      source: StudyTimeSource.reviewHub.wireName,
+      sessionId: _reviewSessionId,
+      scopeKey: _currentScopeKey(),
+      entry: queue[clampedStart],
+      meta: {
+        'count': queue.length,
+        'accent': widget.store.settings.accent,
+        'listenRate': widget.store.settings.listenRate,
+      },
+    );
+    _scheduleScrollPlayingRowIntoView();
+    unawaited(_runListenLoop(token));
+  }
+
+  void _pauseListening() {
+    if (!_isListening || _isListenPaused) return;
+    _listenRunToken++;
+    unawaited(widget.tts.stop());
+    if (mounted) {
+      setState(() => _isListenPaused = true);
+    } else {
+      _isListenPaused = true;
+    }
+  }
+
+  void _resumeListening() {
+    if (!_isListening || !_isListenPaused || _listenQueue.isEmpty) return;
+    HapticFeedback.selectionClick();
+    final token = ++_listenRunToken;
+    setState(() {
+      _isListenPaused = false;
+      _listenPhase = 'en';
+    });
+    _scheduleScrollPlayingRowIntoView();
+    unawaited(_runListenLoop(token));
+  }
+
+  void _stepListening(int delta) {
+    if (!_isListening || _listenQueue.isEmpty) return;
+    final next = (_listenIndex + delta).clamp(0, _listenQueue.length - 1);
+    if (next == _listenIndex && _isListenPaused) return;
+    HapticFeedback.selectionClick();
+    final token = ++_listenRunToken;
+    unawaited(widget.tts.stop());
+    setState(() {
+      _listenIndex = next;
+      _listenPhase = 'en';
+    });
+    _scheduleScrollPlayingRowIntoView();
+    if (!_isListenPaused) {
+      unawaited(_runListenLoop(token));
+    }
+  }
+
+  void _jumpListeningToIndex(int index) {
+    if (!_isListening || index < 0 || index >= _listenQueue.length) return;
+    HapticFeedback.selectionClick();
+    final token = ++_listenRunToken;
+    unawaited(widget.tts.stop());
+    setState(() {
+      _listenIndex = index;
+      _isListenPaused = false;
+      _listenPhase = 'en';
+    });
+    _scheduleScrollPlayingRowIntoView();
+    unawaited(_runListenLoop(token));
+  }
+
+  void _stopListening({bool notify = true}) {
+    if (!_isListening && _listenQueue.isEmpty) return;
+    _listenRunToken++;
+    unawaited(widget.tts.stop());
+    if (notify && mounted) {
+      setState(() {
+        _isListening = false;
+        _isListenPaused = false;
+        _listenQueue = const [];
+        _listenIndex = 0;
+        _listenPhase = 'en';
+      });
+    } else {
+      _isListening = false;
+      _isListenPaused = false;
+      _listenQueue = const [];
+      _listenIndex = 0;
+      _listenPhase = 'en';
+    }
+  }
+
+  void _scheduleScrollPlayingRowIntoView() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_isListening) return;
+      final ctx = _playingRowKey.currentContext;
+      if (ctx != null) {
+        Scrollable.ensureVisible(
+          ctx,
+          alignment: 0.35,
+          duration: const Duration(milliseconds: 280),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    });
+  }
+
+  Future<void> _runListenLoop(int token) async {
+    while (mounted &&
+        _isListening &&
+        !_isListenPaused &&
+        token == _listenRunToken &&
+        _listenIndex < _listenQueue.length) {
+      final entry = _listenQueue[_listenIndex];
+      if (mounted) {
+        setState(() => _listenPhase = 'en');
+        _scheduleScrollPlayingRowIntoView();
+      }
+
+      final rate = widget.store.settings.listenRate.clamp(0.5, 2.0);
+      final accent = widget.store.settings.accent;
+
+      await widget.tts.speakAndWait(
+        entry.word,
+        accent: accent,
+        rate: rate,
+      );
+      if (!mounted ||
+          !_isListening ||
+          _isListenPaused ||
+          token != _listenRunToken) {
+        return;
+      }
+
+      final zhText = TtsService.formatMeaningForSpeech(entry.meaning);
+      if (zhText.isNotEmpty) {
+        final enToZhMs = (280 / rate).round().clamp(140, 460);
+        await Future<void>.delayed(Duration(milliseconds: enToZhMs));
+        if (!mounted ||
+            !_isListening ||
+            _isListenPaused ||
+            token != _listenRunToken) {
+          return;
+        }
+
+        if (mounted) {
+          setState(() => _listenPhase = 'zh');
+        }
+        final zhRate = widget.store.settings.listenRate.clamp(0.5, 2.0);
+        await widget.tts.speakAndWait(
+          zhText,
+          accent: 'zh-CN',
+          rate: zhRate,
+        );
+        if (!mounted ||
+            !_isListening ||
+            _isListenPaused ||
+            token != _listenRunToken) {
+          return;
+        }
+      }
+
+      if (_listenIndex + 1 >= _listenQueue.length) {
+        final total = _listenQueue.length;
+        if (mounted) {
+          setState(() {
+            _isListening = false;
+            _isListenPaused = false;
+            _listenQueue = const [];
+            _listenIndex = 0;
+            _listenPhase = 'en';
+          });
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('听词完成（$total 词）')),
+          );
+        }
+        return;
+      }
+
+      final nextRate = widget.store.settings.listenRate.clamp(0.5, 2.0);
+      final betweenWordsMs = (580 / nextRate).round().clamp(260, 960);
+      await Future<void>.delayed(Duration(milliseconds: betweenWordsMs));
+      if (!mounted ||
+          !_isListening ||
+          _isListenPaused ||
+          token != _listenRunToken) {
+        return;
+      }
+
+      if (mounted) {
+        setState(() {
+          _listenIndex++;
+          _listenPhase = 'en';
+        });
+      }
+    }
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _stopListening(notify: false);
     _stopDwellTracking(endSession: true);
     _searchCtrl.dispose();
     super.dispose();
@@ -265,6 +499,9 @@ class _ReviewHubPageState extends State<ReviewHubPage>
       !_hasActiveFilters;
 
   void _resetFilters() {
+    if (_isListening) {
+      _stopListening();
+    }
     setState(() {
       _searchCtrl.clear();
       _minForgetCount = 0;
@@ -333,7 +570,11 @@ class _ReviewHubPageState extends State<ReviewHubPage>
           final inMeaning = candidate.meaning.toLowerCase().contains(query);
           final inNote = p.note.toLowerCase().contains(query);
           final inMnemonic = candidate.mnemonic.toLowerCase().contains(query);
-          if (!inWord && !inMeaning && !inNote && !inMnemonic) continue;
+          final inExampleSource =
+              candidate.exampleSource.toLowerCase().contains(query);
+          if (!inWord && !inMeaning && !inNote && !inMnemonic && !inExampleSource) {
+            continue;
+          }
         }
         matched.add(candidate);
       }
@@ -381,7 +622,11 @@ class _ReviewHubPageState extends State<ReviewHubPage>
           final inMeaning = candidate.meaning.toLowerCase().contains(query);
           final inNote = p.note.toLowerCase().contains(query);
           final inMnemonic = candidate.mnemonic.toLowerCase().contains(query);
-          if (!inWord && !inMeaning && !inNote && !inMnemonic) continue;
+          final inExampleSource =
+              candidate.exampleSource.toLowerCase().contains(query);
+          if (!inWord && !inMeaning && !inNote && !inMnemonic && !inExampleSource) {
+            continue;
+          }
         }
 
         matched.add(candidate);
@@ -678,6 +923,36 @@ class _ReviewHubPageState extends State<ReviewHubPage>
                         fontSize: 16,
                       ),
                     ),
+                    if (entry.hasExample) ...[
+                      const SizedBox(height: 10),
+                      VocabExampleCard(
+                        word: entry.word,
+                        example: entry.example,
+                        exampleZh: entry.exampleZh,
+                        exampleSource: entry.exampleSource,
+                        compact: true,
+                        onSpeak: () {
+                          widget.store.logInteraction(
+                            type: 'tts_play',
+                            source: StudyTimeSource.reviewHub.wireName,
+                            sessionId: _reviewSessionId,
+                            entry: entry,
+                            meta: {
+                              'accent': widget.store.settings.accent,
+                              'rate': widget.store.settings.speechRate,
+                              'target': 'example',
+                            },
+                          );
+                          unawaited(
+                            widget.tts.speak(
+                              entry.example,
+                              accent: widget.store.settings.accent,
+                              rate: widget.store.settings.speechRate,
+                            ),
+                          );
+                        },
+                      ),
+                    ],
                     if (entry.hasMnemonic) ...[
                       const SizedBox(height: 10),
                       Container(
@@ -925,10 +1200,14 @@ class _ReviewHubPageState extends State<ReviewHubPage>
           ],
           selectedValue: _category,
           onChanged: (v) {
+            if (_isListening) {
+              _stopListening();
+            }
             setState(() {
               _category = v;
               _hideMastered = v == _HubCategory.errors;
               _revealStageByWordKey.clear();
+              _fabExpanded = false;
               if (v != _HubCategory.all) {
                 _browseUnit = null;
                 _browseLesson = null;
@@ -950,7 +1229,7 @@ class _ReviewHubPageState extends State<ReviewHubPage>
                   controller: _searchCtrl,
                   onChanged: (_) => setState(() {}),
                   decoration: InputDecoration(
-                    hintText: '搜索单词、释义或笔记',
+                    hintText: '搜索单词、释义、助记或年份',
                     prefixIcon: const Icon(Icons.search_rounded, size: 20),
                     suffixIcon: _searchCtrl.text.isEmpty
                         ? null
@@ -1172,11 +1451,15 @@ class _ReviewHubPageState extends State<ReviewHubPage>
                                             store.progressFor(entry.wordKey);
                                         final revealStage =
                                             _effectiveRevealStage(entry.wordKey);
+                                        final isPlaying =
+                                            _currentListeningEntry?.id ==
+                                                entry.id;
                                         return _buildWordRow(
                                           context,
                                           entry,
                                           progress,
                                           revealStage,
+                                          isPlaying: isPlaying,
                                         );
                                       },
                                     )
@@ -1208,11 +1491,16 @@ class _ReviewHubPageState extends State<ReviewHubPage>
                                                             _effectiveRevealStage(
                                                           entry.wordKey,
                                                         );
+                                                        final isPlaying =
+                                                            _currentListeningEntry
+                                                                    ?.id ==
+                                                                entry.id;
                                                         return _buildWordRow(
                                                           context,
                                                           entry,
                                                           progress,
                                                           revealStage,
+                                                          isPlaying: isPlaying,
                                                         );
                                                       },
                                                     )
@@ -1321,51 +1609,52 @@ class _ReviewHubPageState extends State<ReviewHubPage>
                 ],
               ),
             ),
-            if (!_showAllCourseBrowser && entries.isNotEmpty)
+            if (_isListening && _currentListeningEntry != null)
               Positioned(
-                right: 16,
+                left: 16,
+                right: (!_showAllCourseBrowser && entries.isNotEmpty) ? 84 : 16,
                 bottom: 16,
-                child: UiInspectTag(
-                  page: '词本页',
-                  label: '开刷悬浮胶囊按钮',
-                  symbol: 'ReviewHubPage.build (launchFilteredFab)',
-                  file: 'lib/pages/review_hub_page.dart',
-                  line: 1055,
-                  layer: 20,
-                  child: Material(
-                    color: scheme.primary,
-                    shape: const StadiumBorder(),
-                    clipBehavior: Clip.antiAlias,
-                    child: InkWell(
-                      customBorder: const StadiumBorder(),
-                      onTap: () => unawaited(_launchFilteredDeck(entries)),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 20,
-                          vertical: 14,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.play_arrow_rounded,
-                              size: 20,
-                              color: scheme.onPrimary,
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              '开刷 (${entries.length})',
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .labelLarge
-                                  ?.copyWith(color: scheme.onPrimary),
-                            ),
-                          ],
-                        ),
-                      ),
+                child: Align(
+                  alignment: Alignment.bottomLeft,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 440),
+                    child: _buildListeningPlayerBar(
+                      context,
+                      _currentListeningEntry!,
+                      store.settings.listenRate,
                     ),
                   ),
                 ),
+              ),
+            if (!_showAllCourseBrowser && entries.isNotEmpty)
+              ExpressiveFabMenu(
+                expanded: _fabExpanded,
+                onExpandedChanged: (v) => setState(() => _fabExpanded = v),
+                actions: [
+                  ExpressiveFabMenuAction(
+                    label: _isListening ? '停止听词' : '听词 (${entries.length})',
+                    icon: _isListening
+                        ? Icons.stop_rounded
+                        : Icons.headphones_rounded,
+                    onTap: () {
+                      if (_isListening) {
+                        _stopListening();
+                      } else {
+                        _startListening(entries);
+                      }
+                    },
+                  ),
+                  ExpressiveFabMenuAction(
+                    label: '开刷 (${entries.length})',
+                    icon: Icons.play_arrow_rounded,
+                    onTap: () {
+                      if (_isListening) {
+                        _stopListening();
+                      }
+                      unawaited(_launchFilteredDeck(entries));
+                    },
+                  ),
+                ],
               ),
           ],
         );
@@ -1654,10 +1943,14 @@ class _ReviewHubPageState extends State<ReviewHubPage>
               customBorder: const StadiumBorder(),
               onTap: () {
                 HapticFeedback.selectionClick();
+                if (_isListening) {
+                  _stopListening();
+                }
                 setState(() {
                   _browseLesson = null;
                   _browseUnit = null;
                   _minForgetCount = 0;
+                  _fabExpanded = false;
                   _revealStageByWordKey.clear();
                 });
               },
@@ -2182,12 +2475,186 @@ class _ReviewHubPageState extends State<ReviewHubPage>
     );
   }
 
+  Widget _buildListeningPlayerBar(
+    BuildContext context,
+    VocabEntry entry,
+    double listenRate,
+  ) {
+    final scheme = Theme.of(context).colorScheme;
+    final textTheme = Theme.of(context).textTheme;
+    final phaseLabel = _isListenPaused
+        ? '暂停'
+        : (_listenPhase == 'zh' ? '中' : '英');
+
+    return UiInspectTag(
+      page: '词本页',
+      label: '听词悬浮播放条',
+      symbol: '_buildListeningPlayerBar',
+      file: 'lib/pages/review_hub_page.dart',
+      line: 2431,
+      layer: 20,
+      child: Material(
+        color: scheme.secondaryContainer,
+        elevation: 2,
+        shadowColor: Colors.black.withValues(alpha: 0.16),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: SizedBox(
+          height: 58,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(10, 0, 6, 0),
+            child: Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: _isListenPaused
+                        ? scheme.surfaceContainerHighest
+                        : (_listenPhase == 'zh'
+                              ? scheme.tertiaryContainer
+                              : scheme.primary),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    phaseLabel,
+                    style: textTheme.labelSmall?.copyWith(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: _isListenPaused
+                          ? scheme.onSurfaceVariant
+                          : (_listenPhase == 'zh'
+                                ? scheme.onTertiaryContainer
+                                : scheme.onPrimary),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        entry.word,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          color: scheme.onSecondaryContainer,
+                        ),
+                      ),
+                      Text(
+                        '${_listenIndex + 1}/${_listenQueue.length} · ${listenRate.toStringAsFixed(1)}×',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: textTheme.labelSmall?.copyWith(
+                          fontSize: 10.5,
+                          color: scheme.onSecondaryContainer.withValues(
+                            alpha: 0.78,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                SizedBox(
+                  width: 32,
+                  height: 36,
+                  child: IconButton(
+                    tooltip: '上一个',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    onPressed:
+                        _listenIndex > 0 ? () => _stepListening(-1) : null,
+                    icon: Icon(
+                      Icons.skip_previous_rounded,
+                      size: 20,
+                      color: _listenIndex > 0
+                          ? scheme.onSecondaryContainer
+                          : scheme.onSecondaryContainer.withValues(alpha: 0.35),
+                    ),
+                  ),
+                ),
+                Material(
+                  color: scheme.primary,
+                  shape: const CircleBorder(),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    customBorder: const CircleBorder(),
+                    onTap: () {
+                      if (_isListenPaused) {
+                        _resumeListening();
+                      } else {
+                        _pauseListening();
+                      }
+                    },
+                    child: SizedBox(
+                      width: 34,
+                      height: 34,
+                      child: Icon(
+                        _isListenPaused
+                            ? Icons.play_arrow_rounded
+                            : Icons.pause_rounded,
+                        size: 20,
+                        color: scheme.onPrimary,
+                      ),
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  width: 32,
+                  height: 36,
+                  child: IconButton(
+                    tooltip: '下一个',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    onPressed: _listenIndex + 1 < _listenQueue.length
+                        ? () => _stepListening(1)
+                        : null,
+                    icon: Icon(
+                      Icons.skip_next_rounded,
+                      size: 20,
+                      color: _listenIndex + 1 < _listenQueue.length
+                          ? scheme.onSecondaryContainer
+                          : scheme.onSecondaryContainer.withValues(alpha: 0.35),
+                    ),
+                  ),
+                ),
+                SizedBox(
+                  width: 30,
+                  height: 36,
+                  child: IconButton(
+                    tooltip: '停止听词',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    onPressed: _stopListening,
+                    icon: Icon(
+                      Icons.close_rounded,
+                      size: 18,
+                      color: scheme.onSecondaryContainer.withValues(alpha: 0.8),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildWordRow(
     BuildContext context,
     VocabEntry entry,
     WordProgress progress,
-    int revealStage,
-  ) {
+    int revealStage, {
+    bool isPlaying = false,
+  }) {
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final showLocationBadge = _browseLesson == null;
@@ -2218,67 +2685,81 @@ class _ReviewHubPageState extends State<ReviewHubPage>
       symbol: '_buildWordRow',
       file: 'lib/pages/review_hub_page.dart',
       line: 1845,
-      child: InkWell(
-        onTap: () {
-        if (_maskMode != _MaskMode.off) {
-          final int nextStage;
-          if (_maskMode == _MaskMode.all) {
-            if (revealStage == 0) {
-              // Layer 1: show mnemonic first (if present), otherwise jump straight to translation.
-              nextStage = hasAux ? 1 : 2;
-            } else if (revealStage == 1) {
-              // Layer 2: reveal translation as well.
-              nextStage = 2;
+      child: ColoredBox(
+        key: isPlaying ? _playingRowKey : null,
+        color: isPlaying
+            ? scheme.primaryContainer.withValues(alpha: 0.42)
+            : Colors.transparent,
+        child: InkWell(
+          onTap: () {
+            if (_maskMode != _MaskMode.off) {
+              final int nextStage;
+              if (_maskMode == _MaskMode.all) {
+                if (revealStage == 0) {
+                  // Layer 1: show mnemonic first (if present), otherwise jump straight to translation.
+                  nextStage = hasAux ? 1 : 2;
+                } else if (revealStage == 1) {
+                  // Layer 2: reveal translation as well.
+                  nextStage = 2;
+                } else {
+                  nextStage = 0;
+                }
+              } else {
+                // meaningOnly: mnemonic is already visible (stage 1), toggle translation (stage 2).
+                nextStage = revealStage >= 2 ? 1 : 2;
+              }
+              setState(() {
+                _revealStageByWordKey[entry.wordKey] = nextStage;
+              });
+              widget.store.logInteraction(
+                type: 'meaning_reveal',
+                source: StudyTimeSource.reviewHub.wireName,
+                sessionId: _reviewSessionId,
+                scopeKey: _currentScopeKey(),
+                entry: entry,
+                meta: {
+                  'maskMode': _maskMode.name,
+                  'stage': nextStage,
+                  'mnemonicVisible': nextStage >= 1,
+                  'meaningVisible': nextStage >= 2,
+                },
+              );
+            } else if (_isListening) {
+              final idx = _listenQueue.indexWhere((e) => e.id == entry.id);
+              if (idx >= 0) {
+                _jumpListeningToIndex(idx);
+              } else {
+                _speakEntry(entry);
+              }
             } else {
-              nextStage = 0;
+              _speakEntry(entry);
             }
-          } else {
-            // meaningOnly: mnemonic is already visible (stage 1), toggle translation (stage 2).
-            nextStage = revealStage >= 2 ? 1 : 2;
-          }
-          setState(() {
-            _revealStageByWordKey[entry.wordKey] = nextStage;
-          });
-          widget.store.logInteraction(
-            type: 'meaning_reveal',
-            source: StudyTimeSource.reviewHub.wireName,
-            sessionId: _reviewSessionId,
-            scopeKey: _currentScopeKey(),
-            entry: entry,
-            meta: {
-              'maskMode': _maskMode.name,
-              'stage': nextStage,
-              'mnemonicVisible': nextStage >= 1,
-              'meaningVisible': nextStage >= 2,
-            },
-          );
-        } else {
-          _speakEntry(entry);
-        }
-      },
-      onLongPress: () => unawaited(_showWordDetailSheet(entry)),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 7, 6, 7),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.baseline,
-                    textBaseline: TextBaseline.alphabetic,
+          },
+          onLongPress: () => unawaited(_showWordDetailSheet(entry)),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 7, 6, 7),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(
-                        entry.word,
-                        style: textTheme.titleSmall?.copyWith(
-                          fontSize: 15.5,
-                          fontWeight: FontWeight.w700,
-                          color: scheme.onSurface,
-                        ),
-                      ),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.baseline,
+                        textBaseline: TextBaseline.alphabetic,
+                        children: [
+                          Text(
+                            entry.word,
+                            style: textTheme.titleSmall?.copyWith(
+                              fontSize: 15.5,
+                              fontWeight: FontWeight.w700,
+                              color: isPlaying
+                                  ? scheme.primary
+                                  : scheme.onSurface,
+                            ),
+                          ),
                       if (progress.forgetCount > 0) ...[
                         const SizedBox(width: 5),
                         Container(
@@ -2384,9 +2865,22 @@ class _ReviewHubPageState extends State<ReviewHubPage>
               child: IconButton(
                 padding: EdgeInsets.zero,
                 constraints: const BoxConstraints(),
-                onPressed: () => _speakEntry(entry),
+                onPressed: () {
+                  if (_isListening) {
+                    final idx = _listenQueue.indexWhere((e) => e.id == entry.id);
+                    if (idx >= 0) {
+                      _jumpListeningToIndex(idx);
+                      return;
+                    }
+                  }
+                  _speakEntry(entry);
+                },
                 icon: Icon(
-                  Icons.volume_up_rounded,
+                  isPlaying
+                      ? (_isListenPaused
+                            ? Icons.pause_circle_outline_rounded
+                            : Icons.graphic_eq_rounded)
+                      : Icons.volume_up_rounded,
                   size: 17,
                   color: scheme.primary,
                 ),
@@ -2420,6 +2914,7 @@ class _ReviewHubPageState extends State<ReviewHubPage>
             ),
           ],
         ),
+      ),
       ),
       ),
     );

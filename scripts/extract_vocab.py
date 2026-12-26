@@ -11,6 +11,7 @@ def main() -> None:
     root = Path(__file__).resolve().parent.parent
     xlsx_path = root / "data" / "英语_勘误版-v2.xlsx"
     mnemonics_path = root / "data" / "mnemonics.json"
+    examples_path = root / "data" / "examples.json"
     out_path = root / "kaoyan_vocab" / "assets" / "vocab_compact.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -23,6 +24,22 @@ def main() -> None:
                 for k, v in raw_mn.items()
                 if str(v).strip()
             }
+
+    examples: dict[str, dict[str, str]] = {}
+    if examples_path.exists():
+        raw_ex = json.loads(examples_path.read_text(encoding="utf-8"))
+        if isinstance(raw_ex, dict):
+            for k, v in raw_ex.items():
+                if isinstance(v, dict):
+                    en = str(v.get("en", "")).strip()
+                    zh = str(v.get("zh", "")).strip()
+                    src = str(v.get("src", "")).strip()
+                    if en:
+                        examples[str(k).strip().lower()] = {
+                            "en": en,
+                            "zh": zh,
+                            "src": src,
+                        }
 
     wb = openpyxl.load_workbook(xlsx_path, data_only=True)
     ws = wb["精简版"]
@@ -90,6 +107,13 @@ def main() -> None:
             mnemonic = mnemonics.get(word_key, "")
             if mnemonic:
                 entry_obj["mnemonic"] = mnemonic
+            ex = examples.get(word_key)
+            if ex:
+                entry_obj["example"] = ex["en"]
+                if ex["zh"]:
+                    entry_obj["exampleZh"] = ex["zh"]
+                if ex["src"]:
+                    entry_obj["exampleSource"] = ex["src"]
             entries.append(entry_obj)
 
         for lm in lessons_meta:
@@ -117,9 +141,14 @@ def main() -> None:
         json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
         encoding="utf-8",
     )
+    mn_count = sum(1 for e in entries if e.get("mnemonic"))
+    ex_count = sum(1 for e in entries if e.get("example"))
+    src_count = sum(1 for e in entries if e.get("exampleSource"))
     print(
         f"Extracted {len(entries)} entries ({len(unique_keys)} unique words) "
-        f"across {len(units_meta)} units to {out_path} ({out_path.stat().st_size} bytes)"
+        f"across {len(units_meta)} units to {out_path} ({out_path.stat().st_size} bytes)\n"
+        f"  mnemonics: {mn_count}/{len(entries)} | examples: {ex_count}/{len(entries)} "
+        f"| verified exam source: {src_count}/{len(entries)}"
     )
 
 

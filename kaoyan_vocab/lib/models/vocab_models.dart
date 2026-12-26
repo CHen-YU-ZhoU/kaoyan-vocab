@@ -13,6 +13,9 @@ class VocabEntry {
     required this.lesson,
     required this.order,
     this.mnemonic = '',
+    this.example = '',
+    this.exampleZh = '',
+    this.exampleSource = '',
   });
 
   final String id;
@@ -23,10 +26,17 @@ class VocabEntry {
   final int lesson;
   final int order;
   final String mnemonic;
+  final String example;
+  final String exampleZh;
+  final String exampleSource;
 
   String get shortLocation => 'U$unit·L$lesson';
 
   bool get hasMnemonic => mnemonic.isNotEmpty;
+
+  bool get hasExample => example.isNotEmpty;
+
+  bool get hasExampleSource => exampleSource.isNotEmpty;
 
   factory VocabEntry.fromJson(Map<String, dynamic> json) {
     final rawWord = (json['word'] as String? ?? '').trim();
@@ -40,6 +50,9 @@ class VocabEntry {
       lesson: (json['lesson'] as num?)?.toInt() ?? 0,
       order: (json['order'] as num?)?.toInt() ?? 0,
       mnemonic: (json['mnemonic'] as String? ?? '').trim(),
+      example: (json['example'] as String? ?? '').trim(),
+      exampleZh: (json['exampleZh'] as String? ?? '').trim(),
+      exampleSource: (json['exampleSource'] as String? ?? '').trim(),
     );
   }
 
@@ -52,6 +65,9 @@ class VocabEntry {
     'lesson': lesson,
     'order': order,
     if (mnemonic.isNotEmpty) 'mnemonic': mnemonic,
+    if (example.isNotEmpty) 'example': example,
+    if (exampleZh.isNotEmpty) 'exampleZh': exampleZh,
+    if (exampleSource.isNotEmpty) 'exampleSource': exampleSource,
   };
 }
 
@@ -1148,6 +1164,7 @@ class AppSettings {
     this.palette = AppPalette.ocean,
     this.autoSpeak = true,
     this.speechRate = 1.0,
+    this.listenRate = 1.0,
     this.accent = 'en-US',
     this.requeueForgotten = true,
     this.defaultShuffle = false,
@@ -1160,6 +1177,8 @@ class AppSettings {
   final bool autoSpeak;
   /// User-facing playback speed multiplier where 1.0 is normal speed (0.5x .. 1.5x).
   final double speechRate;
+  /// Listening playback speed multiplier for wordbook auto-play (0.5x .. 2.0x).
+  final double listenRate;
   final String accent;
   final bool requeueForgotten;
   final bool defaultShuffle;
@@ -1171,6 +1190,7 @@ class AppSettings {
     AppPalette? palette,
     bool? autoSpeak,
     double? speechRate,
+    double? listenRate,
     String? accent,
     bool? requeueForgotten,
     bool? defaultShuffle,
@@ -1182,6 +1202,7 @@ class AppSettings {
       palette: palette ?? this.palette,
       autoSpeak: autoSpeak ?? this.autoSpeak,
       speechRate: speechRate ?? this.speechRate,
+      listenRate: listenRate ?? this.listenRate,
       accent: accent ?? this.accent,
       requeueForgotten: requeueForgotten ?? this.requeueForgotten,
       defaultShuffle: defaultShuffle ?? this.defaultShuffle,
@@ -1206,12 +1227,14 @@ class AppSettings {
       // Migrate legacy flutter_tts scale (0.48 == 1.0x) to human-readable 1.0x scale.
       normalizedRate = ((rawRate / 0.48) * 10).round() / 10.0;
     }
+    final rawListenRate = (json['listenRate'] as num?)?.toDouble();
     return AppSettings(
       themeMode: themeMode,
       useDynamicColor: json['useDynamicColor'] as bool? ?? false,
       palette: AppPalette.fromName(json['palette'] as String?),
       autoSpeak: json['autoSpeak'] as bool? ?? true,
       speechRate: normalizedRate.clamp(0.5, 1.5),
+      listenRate: (rawListenRate ?? 1.0).clamp(0.5, 2.0),
       accent: json['accent'] == 'en-GB' ? 'en-GB' : 'en-US',
       requeueForgotten: json['requeueForgotten'] as bool? ?? true,
       defaultShuffle: json['defaultShuffle'] as bool? ?? false,
@@ -1226,6 +1249,7 @@ class AppSettings {
     'autoSpeak': autoSpeak,
     'speechRate': speechRate,
     'speechRateScale': 'v2',
+    'listenRate': listenRate,
     'accent': accent,
     'requeueForgotten': requeueForgotten,
     'defaultShuffle': defaultShuffle,
